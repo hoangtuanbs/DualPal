@@ -49,6 +49,15 @@ pub async fn read_text(fs: &dyn FileSystem, path: &str, max_bytes: usize) -> Res
     })
 }
 
+/// Save text as a new file at `path`; an existing file is not replaced
+/// (`alreadyExists`). Written under a temporary name and renamed when done.
+pub async fn create_text(fs: &dyn FileSystem, path: &str, text: &str) -> Result<()> {
+    if fs.exists(path).await? {
+        return Err(Error::AlreadyExists(path.to_string()));
+    }
+    super::write_file_atomic(fs, path, text.as_bytes()).await
+}
+
 /// Save text to an existing file. Writes a temporary sibling first and
 /// renames it over the original, so a failed save never leaves a
 /// half-written file. The original's permission bits are kept.
