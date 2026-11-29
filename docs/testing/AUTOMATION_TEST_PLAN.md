@@ -499,6 +499,9 @@ All in `crates/dualpal-core/tests/ops.rs` / `transfers.rs` (local + FaultyFs) un
 | SET-003 | corrupt settings.json → defaults | L2 | P1 | NEW | |
 | SET-004 | unknown fields ignored (forward compatible) | L2 | P2 | NEW | |
 | SET-006 | update check switch and skipped release round-trip; older files load with both empty | L2 | P1 | NEW | |
+| SET-007 | Settings screen choices (theme, text size, density, hidden files, columns, pane start, key bindings) round-trip in camelCase | L2 | P1 | NEW | |
+| SET-008 | a file from before the Settings screen loads with today's behaviour; an unknown choice from a newer version reads as the default | L2 | P1 | NEW | |
+| SET-009 | `update` changes only the given fields; a wrongly shaped change is refused and changes nothing | L2 | P1 | NEW | |
 
 ### 8.5 Connections, secrets, sign-in — `CON`
 
@@ -716,6 +719,7 @@ pub fn call<T: serde::de::DeserializeOwned>(app: &App, cmd: &str, args: serde_js
 | CMD-038 | `open_terminal` records a local folder to `DUALPAL_TERMINAL_LOG`; missing folders are `notFound`, server locations `unsupported` | P1 | |
 | CMD-039 | `latest_release` reads GitHub's latest release (tag, page, date) from `DUALPAL_RELEASES_URL` and sends a User-Agent | P1 | |
 | CMD-040 | `apply_upgrade` needs a finished `download_upgrade`; `download_upgrade` refuses a version that is no longer the newest release | P1 | |
+| CMD-043 | `update_settings(patch)` merges the given fields, returns all settings; a wrong type is `invalid` | P1 | |
 | CMD-050 | `viewer_open`, `viewer_read`, `viewer_close` | P0 | encoding and BOM detected; raw bytes for a range, empty past the end; closed session → `invalid`; missing file → `notFound` |
 | CMD-051 | `viewer_search`, `viewer_count_lines`, `viewer_cancel` | P0 | forward / backward / ignore case, null when none; line feeds before an offset; UTF-16 `encoding` folds whole code units |
 
@@ -741,6 +745,16 @@ Setup: `vitest.config.ts` at repo root reusing `vite.config.ts`, `environment: "
 | UI-UNIT-014 | `PaneState.navigated` hook fires (linked browsing) | P1 | |
 | UI-UNIT-015 | `drag.svelte.ts` state transitions | P1 | start, over target, Shift toggles move, Esc cancels |
 | UI-UNIT-016 | `about.ts` constants (email, donate address) | P1 | address equals README address `0xF8352b493e7750C03bde4bdA94A203B010933735` |
+| UI-UNIT-021 | `keymap` default bindings equal the README shortcuts (Windows/Linux and Mac, Ctrl in place of ⌘) and display as before | P0 | |
+| UI-UNIT-022 | `keymap` records a press as a combination (letters follow the layout, e.g. AZERTY; key position when Alt makes a symbol); reserved keys refused; field-safe keys | P1 | |
+| UI-UNIT-023 | `keymap` conflicts (Shift + punctuation is the same press as the bare key) and replacing a key moves it from the other command | P1 | |
+| UI-UNIT-024 | `keymap` reset one / all, taking a default key back from the command that has it; defaults stored as nothing | P1 | |
+| UI-UNIT-025 | `SettingsDialog` appearance applies to the document at once and saves through `update_settings` | P1 | |
+| UI-UNIT-026 | `SettingsDialog` panes and apps fields save; Esc closes | P1 | |
+| UI-UNIT-027 | `SettingsDialog` keyboard: record, conflict → Replace, reserved key note, Reset (asks when another command has the default key), Reset All | P1 | |
+| UI-UNIT-028 | the update check, About switch, Skip, Editor… and Compare App flows write only their fields (`update_settings`), so a Settings change made meanwhile is kept | P1 | |
+| UI-UNIT-029 | `SettingsDialog` keeps Tab inside the window and gives the focus back when it closes | P1 | |
+| UI-UNIT-017 | `PaneState` back/forward history | P1 | push on each folder change; new navigation clears forward; cap 100; cursor restored; missing folder and disconnected server skipped with notice |
 | UI-UNIT-030 | viewer `encoding.ts` | P0 | decode/encode each encoding, € in Windows-1252, unmappable → null, hex search terms |
 | UI-UNIT-031 | viewer `layout.ts` | P0 | lines, CR, empty lines; long lines cut without splitting UTF-8 and numbered once; UTF-16 after a BOM; no surrogate pair split by a cut or a wrap; wrapped row → byte; wrap; up and down agree on a 1 GB source and read only near the place |
 | UI-UNIT-032 | viewer `PagedSource` | P0 | joins pages, reads each once, shares a fetch on its way, evicts, retries a failed page |
@@ -802,6 +816,8 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-KEY-028 | Ctrl/⌘ Shift L | linked browsing toggles; entering folder in one pane enters same name in other |
 | UI-KEY-029 | shortcuts ignored while typing in an input/editor | F5 inside rename prompt does not copy |
 | UI-KEY-030 | shortcuts disabled while auto-sync locks panes (`frozen`) | F5/F6/F8 make no calls |
+| UI-KEY-037 | Ctrl/⌘ , | Settings opens, also from the filter field |
+| UI-KEY-036 | Alt ← / Alt →, ⌘[ / ⌘] (macOS) | back / forward in the active pane; the folder left gets the cursor back; `historyKey` maps keys only on macOS for ⌘ |
 | UI-KEY-040 | F3 | viewer opens on the cursor file (`viewer_open`), Esc and F3 close it (`viewer_close`); nothing on a folder |
 | UI-KEY-041 | 1 / 2 / 3, Ctrl/⌘ F, F3 / Shift F3 in the viewer | text/hex switch (3 needs media); find focuses the field; Enter/F3 next, Shift F3 previous (`viewer_search` backward); Esc closes find, then the viewer |
 
@@ -821,6 +837,7 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-MOUSE-010 | breadcrumb click navigates | P1 | |
 | UI-MOUSE-011 | dragging the divider between the panes resizes them; arrow keys on it move it; double-click evens them; the split survives a reload | P1 | |
 | UI-MOUSE-012 | the Command Palette toolbar button opens the palette; Open Terminal calls `open_terminal` with the active folder | P1 | |
+| UI-MOUSE-013 | mouse side buttons (buttons 3 and 4) go back and forward in the pane under the pointer; the event default is prevented | P1 | |
 
 **Flows**
 
@@ -859,6 +876,9 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-E2E-040 | *View* in the item menu and the command palette opens the viewer | P1 | |
 | UI-E2E-041 | the viewer has no serious axe violations in text and hex view | P1 | |
 | UI-E2E-031 | unsaved state survives nothing unexpected: reload restores favorites/servers from backend, not localStorage | P2 | |
+| UI-E2E-034 | a command rebound in Settings runs from its new key, the old key does nothing, the palette shows the new key | P1 | |
+| UI-E2E-035 | Settings appearance and pane choices apply at once and are read at start | P1 | |
+| UI-E2E-036 | a pane set to a folder in Settings opens there at start; one left on "Where it was last time" goes back to the last session (home when there is none) | P1 | |
 
 ### 8.15 Full-stack desktop E2E — `DESK` (L7)
 

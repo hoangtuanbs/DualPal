@@ -21,10 +21,12 @@ crates/dualpal-core   Platform-independent Rust core (no Tauri dependency)
   src/ops/            Operation queue: copy, move, delete, rename, create folder
   src/activity.rs     Persistent activity log (JSON lines) and insights
   src/compare.rs      Folder comparison on any two file systems
+  src/checksum.rs     MD5, SHA-1, SHA-256 and XXH128 checksums; checksum files and verification
   src/sync.rs         One-way and two-way sync with per-pair history
   src/rename.rs       Multi Rename rules and presets
   src/difftools.rs    External file compare apps
   src/viewer.rs       File viewer: encodings, streamed search, open files (pages via vfs/range.rs)
+  src/session.rs      The last session's tabs, folders and layout
 src-tauri/            Tauri shell: commands + progress events wiring the core to the UI
 ui/                   Svelte 5 + TypeScript front end (built with Vite)
 ```
@@ -48,6 +50,14 @@ npm run check            # UI type-check
 npm run test:unit        # UI unit + component tests (Vitest, with coverage)
 ```
 
+After adding or updating a dependency, regenerate the third-party license notices that the installers ship and the About window shows (needs `cargo install cargo-about --locked --features cli`; release builds regenerate them too):
+
+```sh
+node scripts/licenses/generate.mjs
+```
+
+A crate under a license not yet listed in `scripts/licenses/about.toml` stops the script, so new licenses get a look before they ship.
+
 The automated test suite is documented in `docs/testing/AUTOMATION_TEST_PLAN.md`. Key commands:
 
 ```sh
@@ -60,8 +70,9 @@ npm run test:unit                    # L5 UI unit/component tests
 ## Mouse
 
 - **Click** an item to put the cursor on it; **Ctrl/⌘-click** marks several, **Shift-click** marks a range. Operations act on all marked items, or on the item under the cursor when none are marked.
-- **Right-click** an item for its menu: open, edit, copy or move to the other pane, rename, compress, copy path, compare, trash or delete. With several items marked, the menu acts on all of them. Right-click empty space for new folder, refresh, select and more.
+- **Right-click** an item for its menu: open, edit, copy or move to the other pane, rename, compress, copy path, compare, checksums, trash or delete. With several items marked, the menu acts on all of them. Right-click empty space for new folder, refresh, select and more.
 - **Drag** items to the other pane, or onto a folder in either pane, to copy them there. Hold **Shift** when you let go to move instead; **Esc** cancels. Files dragged in from Explorer or Finder are copied to the folder they are dropped on.
+- **Side buttons** on a mouse go back and forward in the pane under the pointer. Each pane remembers the folders it has shown (up to 100, servers included); a folder that is gone, or on a server that is no longer connected, is skipped with a notice.
 - **Drag the divider** between the panes to make one wider. Double-click it to make them equal again; the width is remembered. With the divider focused, the arrow keys move it (Shift for bigger steps).
 
 ## Keyboard
@@ -72,6 +83,7 @@ npm run test:unit                    # L5 UI unit/component tests
 | ↑ ↓ / Page Up / Page Down / Home / End | Move cursor |
 | Enter | Open folder, or open file in its default app |
 | Backspace, Ctrl/⌘ ↑ | Enclosing folder |
+| Alt ← / Alt →, ⌘[ / ⌘] on macOS | Back / forward in the active pane (also Go Back / Go Forward in the command palette) |
 | Space / Insert | Mark item |
 | Space on a folder | Mark it and calculate its size (shown in the Size column and the Info panel) |
 | Alt Shift Enter | Calculate the sizes of all folders in the pane |
@@ -102,6 +114,18 @@ npm run test:unit                    # L5 UI unit/component tests
 | Ctrl/⌘ Shift Y | Compare & Sync the folders of both panes |
 | Ctrl/⌘ Shift D | Compare two files in your compare app |
 | Ctrl/⌘ Shift L | Synchronized browsing on / off |
+| Ctrl/⌘ , | Settings (also in the command palette, and in the app menu on macOS) |
+
+These are the default keys. Any command in the command palette can get its own keys under **Settings → Keyboard**; the palette shows the keys in use.
+
+## Settings
+
+Open **Settings** with Ctrl/⌘ , (comma), the gear button in the toolbar, *Settings…* in the command palette, or *Dual Pal → Settings…* on macOS. Changes apply at once and are kept in `settings.json` in the app data folder.
+
+- **Appearance**: theme (follow the system, light or dark), text size (small, normal, large) and the height of the rows in the file lists (normal or compact).
+- **Panes**: show hidden files in every pane, which list view columns to show (Size, Date Modified), and what each pane opens at start: where it was last time, with its tabs (the default, see Last session), the home folder, or a folder you choose. A pane starts in the home folder when its folder is gone.
+- **Apps**: the editor used by Edit (F4), the compare app used by Compare Files, and whether to check for updates automatically. *Choose Editor…*, *Choose Compare App…* and the About window still work too.
+- **Keyboard**: every command of the command palette with its keys. Click a key, or **+** to add one, then press the new keys (Esc stops). A key another command already has asks before it moves over. **Reset** puts one command back on its default keys, **Reset All** all of them. The keys that move the cursor and mark items (arrows, Page Up/Down, Home, End, Enter, Space, Insert, Esc, the Menu key and Shift F10) cannot be changed.
 
 ## Viewing files
 
@@ -126,7 +150,7 @@ Add servers with **+** next to *Servers* in the sidebar. Double-click a server (
 - **Import from other apps**: in the server dialog, *Import from WinSCP, FileZilla or Cyberduck…* reads a WinSCP `.ini` export, FileZilla's `sitemanager.xml` or a Cyberduck `.duck` bookmark file. You see the servers found and why any were skipped, then tick the ones to add. Passwords are kept in the system keychain only when the export holds one that can be read; otherwise the server is added without one. Dual Pal never reads or changes the other app's files.
 - Press ★ while browsing a server to add that folder to the server's own favorites, shown under it in the sidebar.
 - Copy and move work between any two panes: local ↔ server, server ↔ server.
-- **Edit** (F4) or double-click opens a server file in an app; each save is uploaded back. Set the app with **Editor…** in the toolbar. The *Editing* bar shows the files being watched.
+- **Edit** (F4) or double-click opens a server file in an app; each save is uploaded back. Set the app with **Editor…** in the toolbar. The *Editing* bar shows the files being watched. If the file changed on the server since you opened it, a save is not uploaded: the bar shows the conflict and lets you *Overwrite server copy* or *Skip this save* (your local copy keeps its edits either way).
 - Copies to and from servers write each file under a hidden temporary name and rename it when it is complete, so a target never holds half a file. Several files copy at once (two on FTP servers, which often limit connections), and a copy cut off by a dropped connection reconnects and carries on where it stopped (on WebDAV and S3 it starts that file again).
 
 Integration tests against real servers run when `DUALPAL_TEST_SFTP`, `DUALPAL_TEST_FTP`, `DUALPAL_TEST_FTPS`, `DUALPAL_TEST_WEBDAV` or `DUALPAL_TEST_S3` are set. [docker/test-servers](docker/test-servers/README.md) has an SSH server, FTP/FTPS and WebDAV servers and an S3 emulator to run them against, which Linux CI starts:
@@ -144,14 +168,25 @@ The three arrow buttons in the toolbar keep the two panes' folders in sync while
 
 Folders on this computer are watched, so a change is synced within a couple of seconds. Servers, buckets and Windows network or WSL folders send no change notifications, so they are checked every 10 seconds. While auto-sync runs, the panes are locked and a bar shows what it is doing; click the lit button again, or *Stop*, to end it. Each sync appears under *Operations*.
 
+## Last session
+
+Dual Pal opens the way you left it. While it runs, it keeps `session.json` in the app data folder up to date with:
+
+- the tabs open on each side, the folder each one shows and which tab was in front;
+- each tab's view (list or icons), sort order and whether hidden files are shown;
+- the width of the two panes, whether the Info panel is shown and which pane had the focus.
+
+The window's size, position and maximized state are kept as well. At the next launch the tabs come back in place. A local folder that has since been deleted opens the nearest folder above it that still exists. Tabs on servers that are not connected yet, or on drives that are gone, are left out, and a side left with no tabs opens your home folder. A missing or damaged `session.json` simply starts with one tab per side in your home folder.
+
 ## Compare, sync and power tools
 
-- **Compare & Sync** compares the folders in the two panes (local or on any server) by size and date, size only, or content. Choose *Update →* (copy new and changed items to the right), *Mirror →* (make the right an exact copy) or *Two-way ⇄*. Every planned step can be changed before you press *Synchronize*, and deletions are confirmed first.
-- Two-way sync remembers each folder pair after it syncs, so it can tell a file deleted on one side from a new file on the other, and an edit on one side from an edit on both (a conflict, which is left for you to decide). The first sync of a pair never deletes. Servers that stamp uploads with their own time (S3) do not cause copies back and forth.
+- **Compare & Sync** compares the folders in the two panes (local or on any server) by size and date (size first, then the modified time), or by content. Choose *Update →* (copy new and changed items to the right), *Mirror →* (make the right an exact copy) or *Two-way ⇄*. Every planned step can be changed before you press *Synchronize*, and deletions are confirmed first.
+- Two-way sync remembers each folder pair after it syncs, so it can tell a file deleted on one side from a new file on the other, and an edit on one side from an edit on both (a conflict, which is left for you to decide). The first sync of a pair never deletes. Names that differ only in case (`Case.txt` and `case.txt`) are left as conflicts in every mode, so neither overwrites the other on a case-insensitive disk. Servers that stamp uploads with their own time (S3) do not cause copies back and forth.
 - **Save as Favorite** keeps the pair, mode and options under *Syncs* in the sidebar and in the command palette; servers are connected when you open one.
 - **Linked** (synchronized browsing): going into a folder, or up, in one pane does the same in the other.
 - **Compare Files** opens two files in your compare app (FileMerge, Beyond Compare, Kaleidoscope, VS Code, BBEdit, WinMerge, Meld, P4Merge…, found automatically; choose with *Choose Compare App…* in the command palette). Server files are downloaded first. In Compare & Sync, double-click a changed file.
 - **Multi Rename** renames the marked items with rules (replace text or a regular expression, change case, insert text with `{name}` `{ext}` `{parent}` `{date}` `{n}` tokens, numbering, remove characters, change extension) and shows every new name before it renames. Rule sets can be saved as presets; a few come built in. Swapping names between items works.
+- **Checksums** hash the marked items, or the one under the cursor, folders included, with MD5, SHA-1, SHA-256 or XXH128 (*Calculate Checksums…* in the menu or the command palette). Copy the list, or save it as a checksum file next to the files (`.md5`, `.sha1`, `.sha256` or `.xxh128`) in the standard `md5sum` layout. *Verify Checksums* on such a file lists each file it names as OK, FAILED (different) or MISSING, failures first. Files are read in pieces, so this works on servers and buckets too.
 - **Activity insights** (from the Activity tab or the palette) shows what was done per day, by kind and by place, transfer speed, the largest transfers and recent failures.
 
 ## Roadmap
@@ -182,7 +217,7 @@ Dual Pal looks for a new release at most once a day, a few seconds after it star
   Installs wait while file operations are running.
 - When neither is possible (no installer for this platform, or an install Dual Pal does not recognise), the bar offers **Download…**, which opens the release page.
 - **Skip this version** stops the automatic check from announcing that release; a newer one is announced as usual, and a manual check still shows it. **Later** hides the bar until the next check.
-- To turn the automatic check off, untick **Check for updates automatically** in the **About** window, or choose **Stop Checking for Updates Automatically** in the command palette.
+- To turn the automatic check off, untick **Check for updates automatically** in **Settings → Apps** or the **About** window, or choose **Stop Checking for Updates Automatically** in the command palette.
 
 Signed updates are read from `latest.json` on the newest GitHub release and verified against the public key built into the app, so only releases signed with the maintainer's key are installed that way. Set up signing (below) to use it; installer upgrades rely on GitHub's HTTPS and published digest instead.
 

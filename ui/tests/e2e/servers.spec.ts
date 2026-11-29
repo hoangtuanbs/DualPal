@@ -171,14 +171,26 @@ test.describe("UI-E2E servers", () => {
     expect(saves.map((c) => c.secret)).toEqual(["hunter2", "hunter2"]);
   });
 
-  test("UI-E2E-010 a changed host key blocks the connection with no way to trust it", async ({ page }) => {
-    await withServers(page, sftp({ hostKeyChanged: true, fingerprint: FP }));
+  test("UI-E2E-010 a changed host key is refused until the user replaces it", async ({ page }) => {
+    const OLD = "SHA256:oldkeyfingerprint";
+    await withServers(page, sftp({ hostKeyChanged: true, fingerprint: FP, previousFingerprint: OLD }));
     await serverItem(page, "Build box").dblclick();
-    await expect(page.locator(".notice")).toContainText("could be an attack");
+    // Both fingerprints are shown, with a warning, and Cancel is the default.
+    await expect(dialog(page)).toContainText("has changed");
+    await expect(dialog(page)).toContainText("intercepting");
+    await expect(dialog(page)).toContainText(OLD);
+    await expect(dialog(page)).toContainText(FP);
+    await expect(dialog(page).getByTestId("dialog-cancel")).toBeFocused();
+    await dialog(page).getByTestId("dialog-cancel").click();
     await expect(dialog(page)).toBeHidden();
-    await expect(page.getByRole("button", { name: /Trust/ })).toHaveCount(0);
     expect((await calls(page, "connect")).every((c) => c.trust === null)).toBe(true);
     await expect(row(page, "left", "readme.md")).toBeVisible(); // still home
+
+    // Trying again and choosing to replace the key connects with that fingerprint.
+    await serverItem(page, "Build box").dblclick();
+    await dialog(page).getByRole("button", { name: "Replace key and connect" }).click();
+    await expect(row(page, "left", "app")).toBeVisible();
+    expect((await calls(page, "connect")).at(-1).trust).toBe(FP);
   });
 
   test("UI-E2E-011 an FTPS server's self-signed certificate is shown before trusting it", async ({ page }) => {
@@ -314,6 +326,26 @@ test.describe("UI-E2E servers", () => {
     await expect(bar).toContainText("Upload failed: connection lost");
     await bar.getByRole("button", { name: "Upload" }).click();
     await expect.poll(() => calls(page, "upload_edit_session")).toEqual([{ id: session.id }]);
+
+    // A save held because the server copy changed offers both choices.
+    await emit(page, "edit-session-updated", { ...session, status: "conflict", error: "changed" });
+    await expect(bar).toContainText("Changed on the server since you opened it");
+    await bar.getByRole("button", { name: "Skip this save" }).click();
+    await expect.poll(() => calls(page, "resolve_edit_conflict")).toEqual([{ id: session.id, overwrite: false }]);
+    // The skipped save is still unsent, though the session is watching again.
+    await expect(bar).toContainText("Uploads when you save");
+    await bar.getByRole("button", { name: "Stop editing readme.txt" }).click();
+    await expect(dialog(page)).toContainText("Discard unsent changes?");
+    await dialog(page).getByTestId("dialog-cancel").click();
+    expect(await calls(page, "stop_edit_session")).toEqual([]);
+    await emit(page, "edit-session-updated", { ...session, status: "conflict", error: "changed" });
+    await bar.getByRole("button", { name: "Overwrite server copy" }).click();
+    await expect
+      .poll(() => calls(page, "resolve_edit_conflict"))
+      .toEqual([
+        { id: session.id, overwrite: false },
+        { id: session.id, overwrite: true },
+      ]);
 
     // Stopping a session with unsent changes asks first.
     await emit(page, "edit-session-updated", { ...session, status: "failed", error: "connection lost" });
