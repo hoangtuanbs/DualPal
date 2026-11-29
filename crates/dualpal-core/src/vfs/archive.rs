@@ -1565,9 +1565,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("bomb.7z");
         let mut w = sevenz_rust2::ArchiveWriter::new(File::create(&path).unwrap()).unwrap();
+        // 2 MiB is enough to pass the 1 MiB test limit; LZMA in a debug
+        // build is slow, and a bigger block starves timing-sensitive tests
+        // that run alongside this one.
         w.push_archive_entry(
             sevenz_rust2::ArchiveEntry::new_file("zeros.bin"),
-            Some(io::repeat(0).take(ZEROS as u64)),
+            Some(io::repeat(0).take(2 << 20)),
         )
         .unwrap();
         w.finish().unwrap();
