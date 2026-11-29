@@ -25,6 +25,7 @@ crates/dualpal-core   Platform-independent Rust core (no Tauri dependency)
   src/sync.rs         One-way and two-way sync with per-pair history
   src/rename.rs       Multi Rename rules and presets
   src/difftools.rs    External file compare apps
+  src/session.rs      The last session's tabs, folders and layout
 src-tauri/            Tauri shell: commands + progress events wiring the core to the UI
 ui/                   Svelte 5 + TypeScript front end (built with Vite)
 ```
@@ -48,6 +49,14 @@ npm run check            # UI type-check
 npm run test:unit        # UI unit + component tests (Vitest, with coverage)
 ```
 
+After adding or updating a dependency, regenerate the third-party license notices that the installers ship and the About window shows (needs `cargo install cargo-about --locked --features cli`; release builds regenerate them too):
+
+```sh
+node scripts/licenses/generate.mjs
+```
+
+A crate under a license not yet listed in `scripts/licenses/about.toml` stops the script, so new licenses get a look before they ship.
+
 The automated test suite is documented in `docs/testing/AUTOMATION_TEST_PLAN.md`. Key commands:
 
 ```sh
@@ -62,6 +71,7 @@ npm run test:unit                    # L5 UI unit/component tests
 - **Click** an item to put the cursor on it; **Ctrl/⌘-click** marks several, **Shift-click** marks a range. Operations act on all marked items, or on the item under the cursor when none are marked.
 - **Right-click** an item for its menu: open, edit, copy or move to the other pane, rename, compress, copy path, compare, checksums, trash or delete. With several items marked, the menu acts on all of them. Right-click empty space for new folder, refresh, select and more.
 - **Drag** items to the other pane, or onto a folder in either pane, to copy them there. Hold **Shift** when you let go to move instead; **Esc** cancels. Files dragged in from Explorer or Finder are copied to the folder they are dropped on.
+- **Side buttons** on a mouse go back and forward in the pane under the pointer. Each pane remembers the folders it has shown (up to 100, servers included); a folder that is gone, or on a server that is no longer connected, is skipped with a notice.
 - **Drag the divider** between the panes to make one wider. Double-click it to make them equal again; the width is remembered. With the divider focused, the arrow keys move it (Shift for bigger steps).
 
 ## Keyboard
@@ -72,6 +82,7 @@ npm run test:unit                    # L5 UI unit/component tests
 | ↑ ↓ / Page Up / Page Down / Home / End | Move cursor |
 | Enter | Open folder, or open file in its default app |
 | Backspace, Ctrl/⌘ ↑ | Enclosing folder |
+| Alt ← / Alt →, ⌘[ / ⌘] on macOS | Back / forward in the active pane (also Go Back / Go Forward in the command palette) |
 | Space / Insert | Mark item |
 | Space on a folder | Mark it and calculate its size (shown in the Size column and the Info panel) |
 | Alt Shift Enter | Calculate the sizes of all folders in the pane |
@@ -131,6 +142,16 @@ The three arrow buttons in the toolbar keep the two panes' folders in sync while
 - **⇄** copies changes in either pane to the other and passes on deletions made since the last sync. Items changed on both sides are left alone.
 
 Folders on this computer are watched, so a change is synced within a couple of seconds. Servers, buckets and Windows network or WSL folders send no change notifications, so they are checked every 10 seconds. While auto-sync runs, the panes are locked and a bar shows what it is doing; click the lit button again, or *Stop*, to end it. Each sync appears under *Operations*.
+
+## Last session
+
+Dual Pal opens the way you left it. While it runs, it keeps `session.json` in the app data folder up to date with:
+
+- the tabs open on each side, the folder each one shows and which tab was in front;
+- each tab's view (list or icons), sort order and whether hidden files are shown;
+- the width of the two panes, whether the Info panel is shown and which pane had the focus.
+
+The window's size, position and maximized state are kept as well. At the next launch the tabs come back in place. A local folder that has since been deleted opens the nearest folder above it that still exists. Tabs on servers that are not connected yet, or on drives that are gone, are left out, and a side left with no tabs opens your home folder. A missing or damaged `session.json` simply starts with one tab per side in your home folder.
 
 ## Compare, sync and power tools
 
