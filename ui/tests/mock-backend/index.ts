@@ -258,6 +258,10 @@ const handlers: Record<string, Handler> = {
     s.scenario.settings = a.settings;
     return null;
   },
+  update_settings: (a, s) => {
+    s.scenario.settings = { ...s.scenario.settings, ...a.patch };
+    return s.scenario.settings;
+  },
   session: (_a, s) => s.scenario.session ?? null,
   save_session: (a, s) => {
     s.scenario.session = a.session;

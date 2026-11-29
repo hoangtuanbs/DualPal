@@ -392,6 +392,16 @@ pub fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdResul
     state.settings.set(settings)
 }
 
+/// Change some settings (a camelCase object of the fields to change) and
+/// return them all. Other fields keep what is saved.
+#[tauri::command]
+pub fn update_settings(
+    state: State<'_, AppState>,
+    patch: serde_json::Value,
+) -> CmdResult<Settings> {
+    state.settings.update(patch)
+}
+
 /// The last session's tabs and layout, or null when there is none to restore.
 #[tauri::command]
 pub fn session(state: State<'_, AppState>) -> Option<serde_json::Value> {
