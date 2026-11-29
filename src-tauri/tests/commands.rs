@@ -39,6 +39,7 @@ fn tested_commands() -> HashSet<&'static str> {
         "open_path",
         "open_terminal",
         "about_info",
+        "third_party_notices",
         "open_url",
         "latest_release",
         "download_upgrade",
@@ -67,6 +68,8 @@ fn tested_commands() -> HashSet<&'static str> {
         "preview_path",
         "settings",
         "save_settings",
+        "session",
+        "save_session",
         "secrets_status",
         "protect_secrets",
         "unlock_secrets",
@@ -406,6 +409,26 @@ fn about_info() {
     assert_eq!(info["os"], std::env::consts::OS);
     assert_eq!(info["arch"], std::env::consts::ARCH);
     assert!(info["version"].is_string());
+}
+
+/// CMD-012 — the About window can show the third-party licenses.
+#[test]
+fn third_party_notices() {
+    let TestApp { app, tmp: _tmp } = app();
+    let text: Value = call(&app, "third_party_notices", json!({})).unwrap();
+    let text = text.as_str().unwrap();
+    assert!(
+        text.starts_with("Dual Pal third-party notices"),
+        "{}",
+        &text[..80]
+    );
+    for crate_name in ["tauri ", "tokio ", "russh "] {
+        assert!(
+            text.contains(&format!("\n  {crate_name}")),
+            "{crate_name} is listed"
+        );
+    }
+    assert!(text.contains("(npm package)"), "UI packages are listed");
 }
 
 /// `DUALPAL_RELEASES_URL` is process-wide: tests that set it take turns.
@@ -859,6 +882,25 @@ fn settings_round_trip() {
     let settings: Value = call(&app, "settings", json!({})).unwrap();
     assert_eq!(settings["editor"], "/usr/bin/emacs");
     assert_eq!(settings["diffTool"], "meld {left} {right}");
+}
+
+/// CMD-024b — session round trip: none at first, then what was saved, also
+/// after a restart on the same folders; a non-object is refused.
+#[test]
+fn session_round_trip() {
+    let TestApp { app, tmp } = app();
+    let session: Value = call(&app, "session", json!({})).unwrap();
+    assert_eq!(session, Value::Null);
+
+    let saved = json!({ "version": 1, "split": 0.3, "activeSide": 1, "sides": [] });
+    call_ok(&app, "save_session", json!({ "session": saved }));
+    let session: Value = call(&app, "session", json!({})).unwrap();
+    assert_eq!(session, saved);
+
+    assert!(call::<Value>(&app, "save_session", json!({ "session": [1, 2] })).is_err());
+    let file = tmp.path().join("data").join("session.json");
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(on_disk, saved, "session.json is written in the data folder");
 }
 
 /// CMD-025 — `sync_plan` returns a SyncPreview.
