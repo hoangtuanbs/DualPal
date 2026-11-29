@@ -69,6 +69,8 @@ pub struct AppState {
     pub archives: Archives,
     /// Archives being opened, by request id.
     pub archive_cancel: Mutex<HashMap<u64, CancellationToken>>,
+    /// Checksum calculations and verifications that are running, by request id.
+    pub checksum_cancel: Mutex<HashMap<u64, CancellationToken>>,
 }
 
 /// Build the whole application state on `dirs`. The shell calls this with the
@@ -133,6 +135,7 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
         find_cancel: Mutex::new(HashMap::new()),
         archives,
         archive_cancel: Mutex::new(HashMap::new()),
+        checksum_cancel: Mutex::new(HashMap::new()),
     })
 }
 
@@ -225,6 +228,10 @@ pub const COMMANDS: &[&str] = &[
     "cancel_folder_size",
     "find_files",
     "cancel_find_files",
+    "checksum_calculate",
+    "checksum_verify",
+    "cancel_checksum",
+    "checksum_save",
     "read_text",
     "write_text",
     "connections",
@@ -308,6 +315,10 @@ macro_rules! all_commands {
             commands::cancel_folder_size,
             commands::find_files,
             commands::cancel_find_files,
+            commands::checksum_calculate,
+            commands::checksum_verify,
+            commands::cancel_checksum,
+            commands::checksum_save,
             commands::read_text,
             commands::write_text,
             remote::connections,
