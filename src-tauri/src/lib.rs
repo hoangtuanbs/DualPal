@@ -4,9 +4,11 @@
 //! to the UI as `operation-updated` events.
 
 mod commands;
+mod diff;
 mod remote;
 mod tools;
 mod upgrade;
+mod viewer;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,6 +20,7 @@ use dualpal_core::livesync::LiveSync;
 use dualpal_core::places::Favorites;
 use dualpal_core::remote_edit::RemoteEditor;
 use dualpal_core::rename::RenamePresets;
+use dualpal_core::session::SessionStore;
 use dualpal_core::settings::SettingsStore;
 use dualpal_core::sync::{SyncEngine, SyncFavorites};
 use dualpal_core::vault::ProtectedSecrets;
@@ -45,6 +48,8 @@ pub struct AppState {
     /// The optional master password over the connections' secrets.
     pub vault: Arc<ProtectedSecrets>,
     pub settings: SettingsStore,
+    /// Tabs, folders and layout of the last session, restored at launch.
+    pub session: SessionStore,
     pub editor: RemoteEditor,
     /// Folder each live connection opened in, by file system id.
     pub start_paths: Mutex<HashMap<String, String>>,
@@ -60,6 +65,12 @@ pub struct AppState {
     pub folder_size_cancel: Mutex<HashMap<u64, CancellationToken>>,
     /// Name searches that are running, by request id.
     pub find_cancel: Mutex<HashMap<u64, CancellationToken>>,
+    /// Files open in the viewer (F3), with their page caches.
+    pub viewer: dualpal_core::viewer::Sessions,
+    /// Files open in the built-in compare view.
+    pub diff: dualpal_core::diff::DiffSessions,
+    /// Checksum calculations and verifications that are running, by request id.
+    pub checksum_cancel: Mutex<HashMap<u64, CancellationToken>>,
 }
 
 /// Build the whole application state on `dirs`. The shell calls this with the
@@ -76,6 +87,7 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
     ));
     let connections = Connections::open(data_dir.join("connections.json"), vault.clone());
     let settings = SettingsStore::open(data_dir.join("settings.json"));
+    let session = SessionStore::open(data_dir.join("session.json"));
     let cache_dir = dirs.cache;
     let preview_dir = cache_dir.join("preview");
     // Previews are only useful for one run of the app.
@@ -116,6 +128,7 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
         connections,
         vault,
         settings,
+        session,
         editor,
         start_paths: Mutex::new(HashMap::new()),
         preview_dir,
@@ -126,6 +139,9 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
         compare_cancel: Mutex::new(None),
         folder_size_cancel: Mutex::new(HashMap::new()),
         find_cancel: Mutex::new(HashMap::new()),
+        viewer: dualpal_core::viewer::Sessions::default(),
+        diff: dualpal_core::diff::DiffSessions::default(),
+        checksum_cancel: Mutex::new(HashMap::new()),
     })
 }
 
@@ -221,6 +237,10 @@ pub const COMMANDS: &[&str] = &[
     "cancel_folder_size",
     "find_files",
     "cancel_find_files",
+    "checksum_calculate",
+    "checksum_verify",
+    "cancel_checksum",
+    "checksum_save",
     "read_text",
     "write_text",
     "connections",
@@ -237,9 +257,13 @@ pub const COMMANDS: &[&str] = &[
     "edit_sessions",
     "stop_edit_session",
     "upload_edit_session",
+    "resolve_edit_conflict",
     "preview_path",
     "settings",
     "save_settings",
+    "update_settings",
+    "session",
+    "save_session",
     "secrets_status",
     "protect_secrets",
     "unlock_secrets",
@@ -261,6 +285,20 @@ pub const COMMANDS: &[&str] = &[
     "diff_tools",
     "compare_files",
     "activity_insights",
+    "viewer_open",
+    "viewer_read",
+    "viewer_search",
+    "viewer_count_lines",
+    "viewer_cancel",
+    "viewer_close",
+    "diff_open",
+    "diff_lines",
+    "diff_set_options",
+    "diff_set_encoding",
+    "diff_apply",
+    "diff_save",
+    "diff_cancel",
+    "diff_close",
 ];
 
 /// The single `generate_handler!` list, shared by the app and the tests.
@@ -308,6 +346,10 @@ macro_rules! all_commands {
             commands::cancel_folder_size,
             commands::find_files,
             commands::cancel_find_files,
+            commands::checksum_calculate,
+            commands::checksum_verify,
+            commands::cancel_checksum,
+            commands::checksum_save,
             commands::read_text,
             commands::write_text,
             remote::connections,
@@ -324,9 +366,13 @@ macro_rules! all_commands {
             remote::edit_sessions,
             remote::stop_edit_session,
             remote::upload_edit_session,
+            remote::resolve_edit_conflict,
             remote::preview_path,
             remote::settings,
             remote::save_settings,
+            remote::update_settings,
+            remote::session,
+            remote::save_session,
             remote::secrets_status,
             remote::protect_secrets,
             remote::unlock_secrets,
@@ -348,6 +394,20 @@ macro_rules! all_commands {
             tools::diff_tools,
             tools::compare_files,
             tools::activity_insights,
+            viewer::viewer_open,
+            viewer::viewer_read,
+            viewer::viewer_search,
+            viewer::viewer_count_lines,
+            viewer::viewer_cancel,
+            viewer::viewer_close,
+            diff::diff_open,
+            diff::diff_lines,
+            diff::diff_set_options,
+            diff::diff_set_encoding,
+            diff::diff_apply,
+            diff::diff_save,
+            diff::diff_cancel,
+            diff::diff_close,
         ]
     };
 }
@@ -413,12 +473,21 @@ fn secrets_from_env() -> Arc<dyn SecretStore> {
     }
 }
 
-/// Plugins that exist only on desktop: in-app updates and relaunch after one.
+/// Plugins that exist only on desktop: in-app updates, relaunch after one,
+/// and the window's size and position kept from the last run.
 #[cfg(desktop)]
 fn desktop_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    use tauri_plugin_window_state::StateFlags;
     builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                // Size, place and maximized, not visibility or decorations,
+                // so the window always opens visible with its frame.
+                .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED)
+                .build(),
+        )
 }
 
 /// WebKitGTK's DMA-BUF renderer leaves the window blank or white on many
@@ -432,6 +501,33 @@ fn linux_webview_workarounds() {
     }
 }
 
+/// Menu id of the app menu's Settings… item; choosing it sends
+/// [`OPEN_SETTINGS_EVENT`] to the window.
+const SETTINGS_MENU_ID: &str = "settings";
+/// Event that opens the Settings screen in the UI.
+pub const OPEN_SETTINGS_EVENT: &str = "open-settings";
+
+/// The standard macOS menu with Settings… (⌘,) after About in the app menu.
+/// Other systems have no app menu; the Settings screen opens from the
+/// keyboard and the command palette there.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() {
+        let settings = MenuItem::with_id(
+            app,
+            SETTINGS_MENU_ID,
+            "Settings…",
+            true,
+            Some("CmdOrCtrl+,"),
+        )?;
+        let separator = PredefinedMenuItem::separator(app)?;
+        app_menu.insert_items(&[&settings, &separator], 2)?;
+    }
+    Ok(menu)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "linux")]
@@ -439,6 +535,12 @@ pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
     #[cfg(desktop)]
     let builder = desktop_plugins(builder);
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(app_menu).on_menu_event(|app, event| {
+        if event.id().0 == SETTINGS_MENU_ID {
+            let _ = app.emit(OPEN_SETTINGS_EVENT, ());
+        }
+    });
     builder
         .setup(|app| {
             let state = build_state(app_dirs(app)?, secrets_from_env())?;

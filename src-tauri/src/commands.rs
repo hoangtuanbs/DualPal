@@ -1,7 +1,8 @@
+use dualpal_core::checksum::{Algorithm, ChecksumEntry, ChecksumProgress, VerifyReport};
 use dualpal_core::folder_size::FolderSize;
 use dualpal_core::ops::FailedItem;
 use dualpal_core::places::Favorite;
-use dualpal_core::search::{SearchOptions, SearchResult};
+use dualpal_core::search::{SearchCriteria, SearchHit, SearchOptions, SearchResult};
 use dualpal_core::{
     ActivityRecord, CancellationToken, ConflictPolicy, Entry, Error, Location, Operation,
     OperationInfo, TransferOptions,
@@ -312,20 +313,31 @@ pub fn cancel_folder_size(state: State<'_, AppState>, request: u64) {
 #[serde(rename_all = "camelCase")]
 struct FindProgress {
     request: u64,
-    hits: Vec<Entry>,
+    hits: Vec<SearchHit>,
     folders: u64,
+    files: u64,
 }
 
-/// Find files and folders named like `query` below `location`. `request`
-/// names this search so that [`cancel_find_files`] can stop it. Matches are
-/// also sent as `find-files-progress` events while the search runs, so the
-/// first ones show before a large tree has been read.
+/// How long a search from the Find dialog may run. It runs in the
+/// background and can be stopped, so the limit only ends a forgotten one.
+const FIND_MAX_MILLIS: u64 = 30 * 60 * 1000;
+
+/// Most matches a search from the Find dialog collects.
+const FIND_MAX_RESULTS: usize = 10_000;
+
+/// Find files and folders below `location` whose names match `query`, and
+/// that meet `criteria` when given (text inside, size, date, kind, hidden;
+/// its own `name` is replaced by `query`). `request` names this search so
+/// that [`cancel_find_files`] can stop it. Matches are also sent as
+/// `find-files-progress` events while the search runs, so the first ones
+/// show before a large tree has been read.
 #[tauri::command]
 pub async fn find_files<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     location: Location,
     query: String,
+    criteria: Option<SearchCriteria>,
     request: u64,
 ) -> CmdResult<SearchResult> {
     use tauri::Emitter;
@@ -335,13 +347,22 @@ pub async fn find_files<R: tauri::Runtime>(
         .lock()
         .unwrap()
         .insert(request, cancel.clone());
-    // New matches go out at once; folder counts at most every 150 ms.
+    let criteria = SearchCriteria {
+        name: query,
+        ..criteria.unwrap_or_default()
+    };
+    let options = SearchOptions {
+        max_millis: FIND_MAX_MILLIS,
+        max_results: FIND_MAX_RESULTS,
+        ..SearchOptions::default()
+    };
+    // New matches go out at once; counts at most every 150 ms.
     let mut last = std::time::Instant::now();
-    let result = dualpal_core::search::find_by_name_with(
+    let result = dualpal_core::search::find(
         &state.registry,
         &location,
-        &query,
-        SearchOptions::default(),
+        &criteria,
+        options,
         &cancel,
         |p| {
             if p.hits.is_empty() && last.elapsed().as_millis() < 150 {
@@ -354,6 +375,7 @@ pub async fn find_files<R: tauri::Runtime>(
                     request,
                     hits: p.hits,
                     folders: p.folders,
+                    files: p.files,
                 },
             );
         },
@@ -363,12 +385,129 @@ pub async fn find_files<R: tauri::Runtime>(
     result
 }
 
-/// Stop the name search `request`. Does nothing if it has finished.
+/// Stop the search `request`. Does nothing if it has finished.
 #[tauri::command]
 pub fn cancel_find_files(state: State<'_, AppState>, request: u64) {
     if let Some(c) = state.find_cancel.lock().unwrap().remove(&request) {
         c.cancel();
     }
+}
+
+/// Checksum progress for `request`, sent as `checksum-progress` events.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChecksumProgressEvent {
+    request: u64,
+    #[serde(flatten)]
+    progress: ChecksumProgress,
+}
+
+/// Forward progress to the window, at most every 150 ms (the last state of a
+/// burst can still be dropped; the command's result carries the final state).
+fn checksum_reporter<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    request: u64,
+) -> impl FnMut(ChecksumProgress) {
+    use tauri::Emitter;
+    let mut last: Option<std::time::Instant> = None;
+    move |progress| {
+        if last.is_some_and(|t| t.elapsed().as_millis() < 150) {
+            return;
+        }
+        last = Some(std::time::Instant::now());
+        let _ = app.emit(
+            "checksum-progress",
+            ChecksumProgressEvent { request, progress },
+        );
+    }
+}
+
+/// Hash `names` (items inside `folder`) with `algorithm`, folders recursively.
+/// `request` names this calculation for [`cancel_checksum`].
+#[tauri::command]
+pub async fn checksum_calculate<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, AppState>,
+    folder: Location,
+    names: Vec<String>,
+    algorithm: Algorithm,
+    request: u64,
+) -> CmdResult<Vec<ChecksumEntry>> {
+    let cancel = CancellationToken::new();
+    state
+        .checksum_cancel
+        .lock()
+        .unwrap()
+        .insert(request, cancel.clone());
+    let result = dualpal_core::checksum::calculate(
+        &state.registry,
+        &folder,
+        &names,
+        algorithm,
+        &cancel,
+        checksum_reporter(app, request),
+    )
+    .await;
+    state.checksum_cancel.lock().unwrap().remove(&request);
+    result
+}
+
+/// Check the files listed in the checksum file `file`. `request` names this
+/// check for [`cancel_checksum`].
+#[tauri::command]
+pub async fn checksum_verify<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, AppState>,
+    file: Location,
+    algorithm: Algorithm,
+    request: u64,
+) -> CmdResult<VerifyReport> {
+    let cancel = CancellationToken::new();
+    state
+        .checksum_cancel
+        .lock()
+        .unwrap()
+        .insert(request, cancel.clone());
+    let result = dualpal_core::checksum::verify(
+        &state.registry,
+        &file,
+        algorithm,
+        &cancel,
+        checksum_reporter(app, request),
+    )
+    .await;
+    state.checksum_cancel.lock().unwrap().remove(&request);
+    result
+}
+
+/// Stop the checksum calculation or verification `request`. Does nothing if
+/// it has finished.
+#[tauri::command]
+pub fn cancel_checksum(state: State<'_, AppState>, request: u64) {
+    if let Some(c) = state.checksum_cancel.lock().unwrap().remove(&request) {
+        c.cancel();
+    }
+}
+
+/// Write the hashes in `entries` to a checksum file `file_name` in `folder`.
+#[tauri::command]
+pub async fn checksum_save(
+    state: State<'_, AppState>,
+    folder: Location,
+    file_name: String,
+    algorithm: Algorithm,
+    entries: Vec<ChecksumEntry>,
+    overwrite: bool,
+) -> CmdResult<Location> {
+    dualpal_core::checksum::write_file(
+        &state.registry,
+        &folder,
+        &file_name,
+        algorithm,
+        &entries,
+        overwrite,
+    )
+    .await
 }
 
 #[tauri::command]

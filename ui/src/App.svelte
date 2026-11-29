@@ -41,14 +41,25 @@
   import MultiRename from "./lib/MultiRename.svelte";
   import CommandPalette, { type Command } from "./lib/CommandPalette.svelte";
   import FindDialog from "./lib/FindDialog.svelte";
+  import { FindSession } from "./lib/find-session.svelte";
+  import ChecksumDialog from "./lib/ChecksumDialog.svelte";
+  import VerifyDialog from "./lib/VerifyDialog.svelte";
+  import { checksumAlgorithmOf } from "./lib/checksum";
   import Insights from "./lib/Insights.svelte";
   import Icon from "./lib/Icon.svelte";
   import AboutDialog from "./lib/AboutDialog.svelte";
   import { emailSupport, openProjectPage } from "./lib/about";
   import UpdateBar from "./lib/UpdateBar.svelte";
+  import Viewer from "./lib/viewer/Viewer.svelte";
+  import DiffView from "./lib/diff/DiffView.svelte";
   import { updates } from "./lib/updates.svelte";
   import { UPDATE_CHECK_DELAY_MS, UPDATE_RECHECK_POLL_MS, activeOperationCount } from "./lib/updates";
   import { SPLIT_DEFAULT, clampSplit, loadSplit, saveSplit, splitAt, splitForKey } from "./lib/split";
+  import SettingsDialog, { type KeyCommand, type SettingsSection } from "./lib/SettingsDialog.svelte";
+  import { prefs } from "./lib/prefs.svelte";
+  import { FIELD_COMMANDS, formatKeys, lookup, worksInFields } from "./lib/keymap";
+  import { historyKey } from "./lib/history-keys";
+  import { captureSession, parseSession, restoreSide, sessionSaver } from "./lib/session";
 
   const groups = [new PaneGroup(new PaneState()), new PaneGroup(new PaneState())];
   let activeIndex = $state(0);
@@ -111,6 +122,8 @@
   let favorites = $state<Favorite[]>([]);
   let connections = $state<ConnectionView[]>([]);
   let editSessions = $state<EditSession[]>([]);
+  /** Sessions whose last save was skipped after a conflict: back to watching, but still unsent. */
+  const skippedSaves = new Set<string>();
   /** The connection being added (null) or edited; undefined when closed. */
   let editing = $state<Connection | null | undefined>(undefined);
   /** The "Import servers" dialog, opened from the server form. */
@@ -121,10 +134,14 @@
   let queuePaused = $state(false);
   let bandwidthLimit = $state(0);
   let transferDefaults = $state<TransferDefaults>({ verify: false, keepGoing: false });
-  // An update waits for queued and running file operations, and for saves
-  // of files edited on a server that are still uploading.
+  // An update waits for queued and running file operations, for saves
+  // of files edited on a server that are still uploading, and for the
+  // compare view's unsaved changes or running save.
   updates.setBusyCheck(
-    () => activeOperationCount(operations) + editSessions.filter((s) => s.status === "uploading").length,
+    () =>
+      activeOperationCount(operations) +
+      editSessions.filter((s) => s.status === "uploading").length +
+      (diffing && diffPending ? 1 : 0),
   );
   let activity = $state<ActivityRecord[]>([]);
   /** The request behind each operation id, so a failed one can be retried. */
@@ -157,8 +174,26 @@
   let renaming = $state<{ items: Entry[]; folder: Location; others: string[] } | null>(null);
   let showPalette = $state(false);
   let showFind = $state(false);
+  /** The Find dialog's search. It keeps running when the dialog closes, and
+   *  panes showing its results receive new matches as they are found. */
+  const findSession = new FindSession();
+  findSession.onhits = (id, hits) => allPanes().forEach((p) => p.addResults(id, hits));
+  /** The Checksums dialog: hash the items of a folder, or verify a checksum file. */
+  let checksumJob = $state<{ kind: "calculate"; folder: Location; names: string[] } | { kind: "verify"; file: Location } | null>(null);
   let showInsights = $state(false);
+  /** The file open in the viewer (F3). */
+  let viewing = $state<{ location: Location; entry: Entry } | null>(null);
+  /** The two files in the built-in compare view. */
+  let diffing = $state<{ left: Location; right: Location } | null>(null);
+  /** The compare view has unsaved changes or a copy or save running. */
+  let diffPending = $state(false);
+  /** Saves made in the compare view; Compare & Sync plans again on each. */
+  let diffSaves = $state(0);
+  /** Compare Files opens the external compare app instead (a setting). */
+  let externalCompare = $state(false);
   let aboutPage = $state<"about" | "donate" | null>(null);
+  /** The Settings screen, open at this section. */
+  let settingsPage = $state<SettingsSection | null>(null);
   /** Synchronized browsing: entering or leaving a folder in one pane does the same in the other. */
   let linked = $state(false);
   let diffTools = $state<DiffTool[]>([]);
@@ -173,6 +208,7 @@
     let unlisten: (() => void) | undefined;
     let unlistenEdits: (() => void) | undefined;
     let unlistenLive: (() => void) | undefined;
+    let unlistenSettings: (() => void) | undefined;
     // PREP-06: a deterministic "app ready" signal for E2E tests, after both
     // panes finish their first listing.
     let resolveReady: (() => void) | undefined;
@@ -183,19 +219,37 @@
       unlisten = await api.onOperationUpdated(onOperationUpdated);
       unlistenLive = await api.onLiveSyncUpdated(onLiveSyncUpdated);
       unlistenEdits = await api.onEditSessionUpdated(onEditSessionUpdated);
+      unlistenSettings = await api.onOpenSettings(() => openSettings());
+      await prefs.load().catch((e) => console.warn("Could not read the settings:", errorMessage(e)));
+      shownHidden = prefs.settings.showHidden ?? false;
+      for (const g of groups) g.current.showHidden = shownHidden;
       await loadConnections();
       editSessions = await api.editSessions();
       const home = await api.homeLocation();
       // Auto-sync left running when the window reloaded: show its folders,
       // the source on the left, before the panes are locked.
       const running = await api.liveSyncStatus();
-      const start = running ? [running.from, running.to] : [home, home];
+      // The last session's tabs and layout; none, or an unreadable one, starts fresh.
+      const saved = parseSession(await api.session().catch(() => null));
+      if (saved) {
+        if (saved.split !== null) split = saved.split;
+        if (saved.showInspector !== null) showInspector = saved.showInspector;
+        activeIndex = saved.activeSide;
+      }
       await Promise.all(
         groups.map(async (g, i) => {
-          await g.current.open(start[i]);
-          if (!g.current.location) await g.current.open(home);
+          // A running auto-sync, or a start folder chosen in Settings, wins
+          // over the last session, which is the default.
+          const start = running ? (i === 0 ? running.from : running.to) : startFolder(i, home);
+          if (start) {
+            await g.current.open(start);
+            if (!g.current.location) await g.current.open(home);
+          } else {
+            await restoreSide(g, saved?.sides[i], home);
+          }
         }),
       );
+      sessionReady = true;
       operations = await api.operations();
       loadQueueControls().catch(() => {});
       activity = await api.activity();
@@ -203,7 +257,9 @@
       volumes = await api.volumes();
       syncs = await api.syncFavorites();
       diffTools = await api.diffTools();
+      externalCompare = !!(await api.settings()).externalCompare;
       if (running) onLiveSyncUpdated(await api.liveSyncStatus());
+      started = true;
     })().catch((e) => (notice = errorMessage(e))).finally(() => resolveReady?.());
     PaneState.navigated = followNavigation;
     // Pick up mounted/unmounted drives and changing free space.
@@ -214,15 +270,71 @@
     // check is due, so a window left open still hears about one (not in E2E tests).
     const updateTimer = window.__DUALPAL_TEST__ ? undefined : setTimeout(() => updates.checkAutomatically(), UPDATE_CHECK_DELAY_MS);
     const updatePoll = window.__DUALPAL_TEST__ ? undefined : setInterval(() => updates.checkAutomatically(), UPDATE_RECHECK_POLL_MS);
+    // Save what is pending when the window goes away.
+    const flushSession = () => void sessionSaves.flush();
+    window.addEventListener("pagehide", flushSession);
+    window.addEventListener("beforeunload", flushSession);
     return () => {
+      window.removeEventListener("pagehide", flushSession);
+      window.removeEventListener("beforeunload", flushSession);
+      sessionSaves.flush();
       unlisten?.();
       unlistenEdits?.();
       unlistenLive?.();
+      unlistenSettings?.();
       clearInterval(timer);
       clearTimeout(updateTimer);
       clearInterval(updatePoll);
       PaneState.navigated = null;
     };
+  });
+
+  // ---- settings -------------------------------------------------------------
+
+  /** The panes have opened their first folders. */
+  let started = false;
+  /** The "show hidden files" setting the panes were last given. */
+  let shownHidden = false;
+
+  /** Open the Settings screen (also from the macOS app menu), unless another
+   *  window is in the way. */
+  function openSettings(section: SettingsSection = "appearance") {
+    if (frozen || dialog || passwordPrompt || editing !== undefined || importing || comparing || renaming || checksumJob || viewing || diffing) return;
+    menu = null;
+    showPalette = false;
+    showFind = false;
+    showInsights = false;
+    aboutPage = null;
+    settingsPage = section;
+  }
+
+  /** What pane `i` opens at start when Settings chose home or a folder;
+   *  null for the default, where it goes back to the last session. A
+   *  missing folder falls back to home later. */
+  function startFolder(i: number, home: Location): Location | null {
+    const choice = prefs.settings.paneStart?.[i];
+    if (choice?.mode === "home") return home;
+    if (choice?.mode === "folder" && choice.folder) return { fs: "local", path: choice.folder };
+    return null;
+  }
+
+  // "Show hidden files" changed in Settings: every pane follows at once.
+  $effect(() => {
+    const hidden = prefs.settings.showHidden ?? false;
+    if (!started || hidden === shownHidden) return;
+    shownHidden = hidden;
+    for (const p of allPanes()) p.showHidden = hidden;
+  });
+
+  // ---- last session ---------------------------------------------------------------
+
+  /** Set once the last session is back, so the empty start never overwrites it. */
+  let sessionReady = $state(false);
+  const sessionSaves = sessionSaver((s) => api.saveSession(s));
+  // Save the tabs, their folders and view settings, and the layout as they change.
+  $effect(() => {
+    if (!sessionReady) return;
+    sessionSaves.schedule(captureSession(groups, { split, showInspector, activeSide: activeIndex }));
   });
 
   function onOperationUpdated(info: OperationInfo) {
@@ -332,6 +444,7 @@
 
   function onEditSessionUpdated(s: EditSession) {
     const i = editSessions.findIndex((x) => x.id === s.id);
+    if (s.status === "stopped" || s.status === "uploaded") skippedSaves.delete(s.id);
     if (s.status === "stopped") {
       if (i >= 0) editSessions.splice(i, 1);
       return;
@@ -406,6 +519,24 @@
               ? `This server's certificate is not signed by an authority your computer trusts, which is normal for routers and NAS boxes. Check that its fingerprint is\n\n${fp}\n\nbefore you continue. Dual Pal will remember it for this server.`
               : `Dual Pal has not connected to this server before. Check that its key fingerprint is ${fp} before you continue. It will be added to ~/.ssh/known_hosts.`,
           confirmLabel: "Trust and connect",
+          onconfirm: () => connectThen(c, after, { ...opts, trust: fp }),
+        };
+      } else if (kind === "hostKeyChanged" && fp) {
+        // Never accepted silently: the user sees both fingerprints and must
+        // choose to replace the recorded one. Cancel leaves it as it was.
+        const prev = (e as { previousFingerprint?: string }).previousFingerprint;
+        const what = c.endpoint.type === "ftp" ? "certificate" : "host key";
+        const where = c.endpoint.type === "ftp" ? "Dual Pal" : "~/.ssh/known_hosts";
+        dialog = {
+          title: `${c.name}'s ${what} has changed`,
+          message:
+            `The server now presents a different ${what} than the one recorded for it. ` +
+            `This happens when the server was reinstalled or its keys were regenerated, but it can also mean someone is intercepting the connection.\n\n` +
+            (prev ? `Recorded:  ${prev}\n` : "") +
+            `Now:  ${fp}\n\n` +
+            `Only continue if you know why it changed, or have checked the new fingerprint with the server's owner. The recorded ${what} in ${where} will be replaced.`,
+          confirmLabel: "Replace key and connect",
+          danger: true,
           onconfirm: () => connectThen(c, after, { ...opts, trust: fp }),
         };
       } else if (kind === "authFailed" && c.endpoint.type === "sftp" && c.endpoint.auth.method !== "agent") {
@@ -694,9 +825,9 @@
     };
   }
 
-  /** Compare two files in the external compare app: two marked files in the
-   *  active pane, or the file under the cursor in each pane, or the file of
-   *  the same name in the other pane. */
+  /** Compare two files in the built-in compare view (or the external compare
+   *  app, if chosen): two marked files in the active pane, or the file under
+   *  the cursor in each pane, or the file of the same name in the other pane. */
   async function compareFiles() {
     const loc = active.location;
     const oloc = other.location;
@@ -720,7 +851,22 @@
     }
     // Keep the left pane's file on the left.
     if (activeIndex === 1 && active.selected.size !== 2) pair.reverse();
-    await api.compareFiles(pair[0], pair[1]).catch((e) => (notice = errorMessage(e)));
+    await openCompare(pair[0], pair[1]).catch((e) => (notice = errorMessage(e)));
+  }
+
+  /** Show two files in the compare view, or the external app when chosen. */
+  async function openCompare(left: Location, right: Location) {
+    if (externalCompare) await api.compareFiles(left, right);
+    else diffing = { left, right };
+  }
+
+  async function toggleExternalCompare() {
+    const s = await api.settings();
+    const next = !externalCompare;
+    await api.saveSettings({ ...s, externalCompare: next || null }).then(
+      () => (externalCompare = next),
+      (e) => (notice = errorMessage(e)),
+    );
   }
 
   async function chooseDiffTool() {
@@ -735,13 +881,12 @@
       input: s.diffTool ?? diffTools[0]?.command ?? "",
       allowEmpty: true,
       confirmLabel: "Save",
-      onconfirm: (cmd) => api.saveSettings({ ...s, diffTool: cmd || null }).catch((e) => (notice = errorMessage(e))),
+      onconfirm: (cmd) => prefs.update({ diffTool: cmd || null }).catch((e) => (notice = errorMessage(e))),
     };
   }
 
   async function useDiffTool(t: DiffTool) {
-    const s = await api.settings();
-    await api.saveSettings({ ...s, diffTool: t.command }).catch((e) => (notice = errorMessage(e)));
+    await prefs.update({ diffTool: t.command }).catch((e) => (notice = errorMessage(e)));
   }
 
   /** Path segments, for comparing folder paths on any system. */
@@ -817,21 +962,32 @@
 
   const commands = $derived.by((): Command[] => {
     const c: Command[] = [
-      { id: "copy", group: "File", title: "Copy to Other Pane", shortcut: "F5", run: () => transfer("copy") },
-      { id: "move", group: "File", title: "Move to Other Pane", shortcut: "F6", run: () => transfer("move") },
-      { id: "newFolder", group: "File", title: "New Folder", shortcut: "F7", run: newFolder },
-      { id: "rename", group: "File", title: "Rename", shortcut: "F2", run: rename },
-      { id: "multiRename", group: "File", title: "Multi Rename…", shortcut: "Shift+F2", run: multiRename },
-      { id: "edit", group: "File", title: "Edit in Editor", shortcut: "F4", run: editInEditor },
-      { id: "terminal", group: "File", title: "Open Terminal Here", shortcut: `${MOD}Shift+T`, run: openTerminal },
+      { id: "copy", group: "File", title: "Copy to Other Pane", run: () => transfer("copy") },
+      { id: "move", group: "File", title: "Move to Other Pane", run: () => transfer("move") },
+      { id: "newFolder", group: "File", title: "New Folder", run: newFolder },
+      { id: "rename", group: "File", title: "Rename", run: rename },
+      { id: "multiRename", group: "File", title: "Multi Rename…", run: multiRename },
+      { id: "view", group: "File", title: "View", run: viewFile },
+      { id: "edit", group: "File", title: "Edit in Editor", run: editInEditor },
+      { id: "terminal", group: "File", title: "Open Terminal Here", run: openTerminal },
       { id: "compress", group: "File", title: "Compress into ZIP", run: compress },
-      { id: "find", group: "File", title: "Find files by name…", shortcut: `${MOD}Shift+F`, run: () => (showFind = true) },
-      { id: "trash", group: "File", title: "Move to Trash", shortcut: "F8", run: trash },
-      { id: "delete", group: "File", title: "Delete Permanently", shortcut: "Shift+Delete", run: remove },
-      { id: "compareFolders", group: "Compare", title: "Compare & Sync Folders…", shortcut: `${MOD}Shift+Y`, run: compareFolders },
-      { id: "compareFiles", group: "Compare", title: "Compare Files", shortcut: `${MOD}Shift+D`, run: compareFiles },
-      { id: "linked", group: "Compare", title: linked ? "Stop Synchronized Browsing" : "Synchronized Browsing", shortcut: `${MOD}Shift+L`, run: toggleLinked },
+      { id: "find", group: "File", title: "Find files…", run: () => active.location && (showFind = true) },
+      { id: "checksums", group: "File", title: "Calculate Checksums…", run: calculateChecksums },
+      { id: "verifyChecksums", group: "File", title: "Verify Checksums", run: () => active.current && verifyChecksums(active.current) },
+      { id: "trash", group: "File", title: "Move to Trash", run: trash },
+      { id: "delete", group: "File", title: "Delete Permanently", run: remove },
+      { id: "compareFolders", group: "Compare", title: "Compare & Sync Folders…", run: compareFolders },
+      { id: "compareFiles", group: "Compare", title: "Compare Files", run: compareFiles },
+      { id: "linked", group: "Compare", title: linked ? "Stop Synchronized Browsing" : "Synchronized Browsing", run: toggleLinked },
+      { id: "settings", group: "Settings", title: "Settings…", run: () => openSettings() },
+      { id: "keyboardSettings", group: "Settings", title: "Keyboard Shortcuts…", run: () => openSettings("keyboard") },
       { id: "chooseDiff", group: "Settings", title: "Choose Compare App…", run: chooseDiffTool },
+      {
+        id: "externalCompare",
+        group: "Settings",
+        title: externalCompare ? "Use the Built-in File Compare" : "Use External Compare App",
+        run: toggleExternalCompare,
+      },
       { id: "chooseEditor", group: "Settings", title: "Choose Editor…", run: chooseEditor },
       ...(vault.protected
         ? [
@@ -843,28 +999,37 @@
             { id: "resetSecrets", group: "Settings", title: "Reset Forgotten Master Password…", run: resetSecrets },
           ]
         : [{ id: "protectSecrets", group: "Settings", title: "Protect Saved Passwords with a Master Password…", run: protectSecrets }]),
-      { id: "selectAll", group: "Select", title: "Select All", shortcut: `${MOD}A`, run: () => active.visible.forEach((it) => active.selected.add(it.path)) },
-      { id: "selectPattern", group: "Select", title: "Select by Name…", shortcut: "+", run: () => selectByPattern(true) },
-      { id: "deselectPattern", group: "Select", title: "Deselect by Name…", shortcut: "−", run: () => selectByPattern(false) },
+      { id: "selectAll", group: "Select", title: "Select All", run: () => active.visible.forEach((it) => active.selected.add(it.path)) },
+      { id: "selectPattern", group: "Select", title: "Select by Name…", run: () => selectByPattern(true) },
+      { id: "deselectPattern", group: "Select", title: "Deselect by Name…", run: () => selectByPattern(false) },
       { id: "deselect", group: "Select", title: "Deselect All", run: () => active.selected.clear() },
-      { id: "list", group: "View", title: "List View", shortcut: `${MOD}1`, run: () => (active.view = "list") },
-      { id: "icons", group: "View", title: "Icon View", shortcut: `${MOD}2`, run: () => (active.view = "icons") },
-      { id: "hidden", group: "View", title: active.showHidden ? "Hide Hidden Files" : "Show Hidden Files", shortcut: `${MOD}Shift+.`, run: () => (active.showHidden = !active.showHidden) },
-      { id: "info", group: "View", title: showInspector ? "Hide Info Panel" : "Show Info Panel", shortcut: `${MOD}I`, run: () => (showInspector = !showInspector) },
-      { id: "filter", group: "View", title: "Filter Items by Name", shortcut: `${MOD}F`, run: () => active.openFilter() },
-      { id: "refresh", group: "View", title: "Refresh", shortcut: `${MOD}R`, run: () => active.refresh() },
-      { id: "folderSizes", group: "View", title: "Calculate Folder Sizes", shortcut: "Alt+Shift+Enter", run: () => active.calculateSizes() },
-      { id: "newTab", group: "View", title: "New Tab", shortcut: `${MOD}T`, run: () => groups[activeIndex].newTab() },
-      { id: "closeTab", group: "View", title: "Close Tab", shortcut: `${MOD}W`, run: () => groups[activeIndex].closeTab() },
-      { id: "switch", group: "View", title: "Switch to Other Pane", shortcut: "Tab", run: () => (activeIndex = 1 - activeIndex) },
+      { id: "list", group: "View", title: "List View", run: () => (active.view = "list") },
+      { id: "icons", group: "View", title: "Icon View", run: () => (active.view = "icons") },
+      { id: "groupByDate", group: "View", title: active.groupByDate ? "Stop Grouping by Date" : "Group by Date Modified", run: () => active.setGroupByDate(!active.groupByDate) },
+      ...(active.groupByDate
+        ? [
+            { id: "collapseGroups", group: "View", title: "Collapse All Date Groups", run: () => active.toggleAllGroups(true) },
+            { id: "expandGroups", group: "View", title: "Expand All Date Groups", run: () => active.toggleAllGroups(false) },
+          ]
+        : []),
+      { id: "hidden", group: "View", title: active.showHidden ? "Hide Hidden Files" : "Show Hidden Files", run: () => (active.showHidden = !active.showHidden) },
+      { id: "info", group: "View", title: showInspector ? "Hide Info Panel" : "Show Info Panel", run: () => (showInspector = !showInspector) },
+      { id: "filter", group: "View", title: "Filter Items by Name", run: () => active.openFilter() },
+      { id: "refresh", group: "View", title: "Refresh", run: () => active.refresh() },
+      { id: "folderSizes", group: "View", title: "Calculate Folder Sizes", run: () => active.calculateSizes() },
+      { id: "newTab", group: "View", title: "New Tab", run: () => groups[activeIndex].newTab() },
+      { id: "closeTab", group: "View", title: "Close Tab", run: () => groups[activeIndex].closeTab() },
+      { id: "nextTab", group: "View", title: "Next Tab", run: () => groups[activeIndex].cycle(1) },
+      { id: "prevTab", group: "View", title: "Previous Tab", run: () => groups[activeIndex].cycle(-1) },
+      { id: "switch", group: "View", title: "Switch to Other Pane", run: () => (activeIndex = 1 - activeIndex) },
       { id: "swap", group: "View", title: "Swap Panes", run: swapPanes },
       { id: "resizePanes", group: "View", title: "Resize Panes (← → to move, Tab when done)", run: () => splitterEl?.focus() },
       { id: "evenPanes", group: "View", title: "Make Panes Equal Width", run: splitReset },
       { id: "same", group: "View", title: "Same Folder in Other Pane", run: sameFolderInOther },
       { id: "favorite", group: "Go", title: isFavorite ? "Remove Folder from Favorites" : "Add Folder to Favorites", run: toggleFavorite },
-      { id: "back", group: "Go", title: "Back", run: () => active.back() },
-      { id: "forward", group: "Go", title: "Forward", run: () => active.forward() },
-      { id: "up", group: "Go", title: "Enclosing Folder", shortcut: `${MOD}↑`, run: () => active.up() },
+      { id: "back", group: "Go", title: "Go Back", run: () => active.back() },
+      { id: "forward", group: "Go", title: "Go Forward", run: () => active.forward() },
+      { id: "up", group: "Go", title: "Enclosing Folder", run: () => active.up() },
       { id: "insights", group: "Activity", title: "Activity Insights…", run: () => (showInsights = true) },
       { id: "about", group: "Help", title: "About Dual Pal", run: () => (aboutPage = "about") },
       { id: "donate", group: "Help", title: "Donate…", run: () => (aboutPage = "donate") },
@@ -889,14 +1054,22 @@
       if (s.connected) c.push({ id: `disc:${s.id}`, group: "Servers", title: `Disconnect ${s.name}`, run: () => disconnect(s) });
     }
     for (const f of syncs) c.push({ id: `sync:${f.id}`, group: "Sync", title: `Sync ${f.name}`, run: () => openSync(f) });
+    // The person's keys, or the defaults.
+    for (const cmd of c) cmd.shortcut = formatKeys(prefs.bindings[cmd.id], isMac);
     return c;
   });
+
+  /** Commands that can have a shortcut: the palette's own ones (not the
+   *  servers, places and syncs it lists), and the palette itself. */
+  const paletteCommand: Command = { id: "palette", group: "View", title: "Command Palette", run: () => (showPalette = true) };
+  const keyCommands = $derived([...commands.filter((c) => !c.id.includes(":")), paletteCommand]);
+  const keyCommandList = $derived<KeyCommand[]>(keyCommands.map(({ id, title, group }) => ({ id, title, group })));
 
   // ---- editing --------------------------------------------------------------
 
   function stopEditing(id: string) {
     const s = editSessions.find((x) => x.id === id);
-    if (s?.status !== "failed") {
+    if (!s || (s.status !== "failed" && s.status !== "conflict" && !skippedSaves.has(id))) {
       api.stopEditSession(id);
       return;
     }
@@ -907,6 +1080,11 @@
       danger: true,
       onconfirm: () => api.stopEditSession(id),
     };
+  }
+
+  function resolveEditConflict(id: string, overwrite: boolean) {
+    if (!overwrite) skippedSaves.add(id);
+    api.resolveEditConflict(id, overwrite).catch((e) => (notice = errorMessage(e)));
   }
 
   /** Open the system terminal in the active pane's folder. */
@@ -923,6 +1101,14 @@
   /** Open the marked files, or the file under the cursor, in the preferred editor. */
   async function editInEditor() {
     await openFiles(true);
+  }
+
+  /** Open the file under the cursor in the viewer (F3). */
+  function viewFile() {
+    const loc = active.location;
+    const entry = active.current;
+    if (!loc || !entry || entry.kind !== "file") return;
+    viewing = { location: { fs: loc.fs, path: entry.path }, entry };
   }
 
   /** Open the marked files (or the one under the cursor) in their apps, or
@@ -955,7 +1141,7 @@
       input: s.editor ?? "",
       allowEmpty: true,
       confirmLabel: "Save",
-      onconfirm: (editor) => api.saveSettings({ ...s, editor: editor || null }).catch((e) => (notice = errorMessage(e))),
+      onconfirm: (editor) => prefs.update({ editor: editor || null }).catch((e) => (notice = errorMessage(e))),
     };
   }
 
@@ -1061,6 +1247,10 @@
   function transfer(type: "copy" | "move") {
     const sources = locationsOf(active);
     if (!sources.length || !other.location) return;
+    if (other.results) {
+      notice = "The other pane shows search results. Go back to a folder there to copy or move into it.";
+      return;
+    }
     enqueue({ type, sources, destination: other.location, conflict: "fail" });
   }
 
@@ -1071,6 +1261,25 @@
     if (active.location?.fs !== "local") remove();
     else if (isWindowsShare(active.location.path)) remove("This location has no Recycle Bin.");
     else enqueue({ type: "trash", targets });
+  }
+
+  /** Hash the marked items, or the one under the cursor, folders recursively. */
+  function calculateChecksums() {
+    const loc = active.location;
+    const names = active.targets.map((e) => e.name);
+    if (!loc || !names.length) return;
+    checksumJob = { kind: "calculate", folder: loc, names };
+  }
+
+  /** Check the files a checksum file lists. */
+  function verifyChecksums(entry: Entry) {
+    const loc = active.location;
+    if (!loc) return;
+    if (entry.kind !== "file" || !checksumAlgorithmOf(entry.name)) {
+      notice = "Pick a .md5, .sha1, .sha256 or .xxh128 file to verify.";
+      return;
+    }
+    checksumJob = { kind: "verify", file: { fs: loc.fs, path: entry.path } };
   }
 
   /** Zip the targets into a new archive next to them. */
@@ -1102,9 +1311,20 @@
     };
   }
 
+  /** Show the Find dialog's matches in the active pane as a flat list. */
+  function feedResults(session: FindSession) {
+    const base = session.base;
+    if (!base) return;
+    const f = session.form;
+    const name = f.name.trim();
+    const label = [name, f.content ? `containing “${f.content}”` : ""].filter(Boolean).join(" ") || "files";
+    showFind = false;
+    active.showResults(base, label, session.hits, session.id);
+  }
+
   function newFolder() {
     const loc = active.location;
-    if (!loc) return;
+    if (!loc || active.results) return;
     dialog = {
       title: "New folder",
       input: "untitled folder",
@@ -1183,6 +1403,9 @@
   }
 
   /** The menu for the marked items, or the one right-clicked. */
+  /** The first key of a command, as menus show it. */
+  const keyOf = (id: string) => formatKeys(prefs.bindings[id]?.slice(0, 1), isMac);
+
   function entryMenu(entry: Entry): MenuItem[] {
     const t = active.targets;
     const n = t.length;
@@ -1202,21 +1425,31 @@
       ...(single?.kind === "dir" && active.location
         ? [{ label: "Open in New Tab", icon: "new-tab", run: () => openInNewTab(single) }]
         : []),
+      ...(single && active.results
+        ? [{ label: "Show in Folder", icon: "folder-open", run: () => active.showInFolder(single) }]
+        : []),
+      ...(single?.kind === "file"
+        ? [{ label: "View", icon: "eye", shortcut: "F3", run: viewFile }]
+        : []),
       {
         label: files.length > 1 ? `Edit ${files.length} Files` : "Edit in Editor",
         icon: "edit",
-        shortcut: "F4",
+        shortcut: keyOf("edit"),
         disabled: !files.length,
         run: editInEditor,
       },
       "separator",
-      { label: `Copy${what} to ${dest}`, icon: "copy", shortcut: "F5", disabled: !other.location, run: () => transfer("copy") },
-      { label: `Move${what} to ${dest}`, icon: "move", shortcut: "F6", disabled: !other.location, run: () => transfer("move") },
+      { label: `Copy${what} to ${dest}`, icon: "copy", shortcut: keyOf("copy"), disabled: !other.location, run: () => transfer("copy") },
+      { label: `Move${what} to ${dest}`, icon: "move", shortcut: keyOf("move"), disabled: !other.location, run: () => transfer("move") },
       "separator",
       single
-        ? { label: "Rename…", icon: "rename", shortcut: "F2", run: rename }
-        : { label: `Rename${what}…`, icon: "multi-rename", shortcut: "Shift+F2", run: multiRename },
+        ? { label: "Rename…", icon: "rename", shortcut: keyOf("rename"), run: rename }
+        : { label: `Rename${what}…`, icon: "multi-rename", shortcut: keyOf("multiRename"), run: multiRename },
       { label: "Compress into ZIP", icon: "archive", run: compress },
+      { label: "Calculate Checksums…", run: calculateChecksums },
+      ...(single && checksumAlgorithmOf(single.name) && single.kind === "file"
+        ? [{ label: "Verify Checksums", run: () => verifyChecksums(single) }]
+        : []),
       {
         label: n === 1 ? "Copy Path" : `Copy ${n} Paths`,
         icon: "clipboard",
@@ -1225,31 +1458,36 @@
         },
       },
       ...(n === 2 && files.length === 2
-        ? [{ label: "Compare Files", icon: "compare-files", shortcut: `${MOD}Shift+D`, run: compareFiles }]
+        ? [{ label: "Compare Files", icon: "compare-files", shortcut: keyOf("compareFiles"), run: compareFiles }]
         : []),
-      ...(single ? [{ label: "Show Info", icon: "info", shortcut: `${MOD}I`, run: () => (showInspector = true) }] : []),
+      ...(single ? [{ label: "Show Info", icon: "info", shortcut: keyOf("info"), run: () => (showInspector = true) }] : []),
       "separator",
-      { label: `Move${what} to Trash`, icon: "trash", shortcut: "F8", run: trash },
-      { label: `Delete${what} Permanently…`, shortcut: "Shift+Del", danger: true, run: () => remove() },
+      { label: `Move${what} to Trash`, icon: "trash", shortcut: keyOf("trash"), run: trash },
+      { label: `Delete${what} Permanently…`, shortcut: keyOf("delete"), danger: true, run: () => remove() },
     ];
   }
 
   /** The menu for empty space in a pane. */
   function folderMenu(): MenuItem[] {
     return [
-      { label: "New Folder…", icon: "folder-plus", shortcut: "F7", run: newFolder },
-      { label: "Refresh", icon: "refresh", shortcut: `${MOD}R`, run: () => active.refresh() },
+      { label: "New Folder…", icon: "folder-plus", shortcut: keyOf("newFolder"), run: newFolder },
+      { label: "Refresh", icon: "refresh", shortcut: keyOf("refresh"), run: () => active.refresh() },
       "separator",
-      { label: "Select All", icon: "select", shortcut: `${MOD}A`, run: () => active.visible.forEach((it) => active.selected.add(it.path)) },
-      { label: "Select by Name…", shortcut: "+", run: () => selectByPattern(true) },
+      { label: "Select All", icon: "select", shortcut: keyOf("selectAll"), run: () => active.visible.forEach((it) => active.selected.add(it.path)) },
+      { label: "Select by Name…", shortcut: keyOf("selectPattern"), run: () => selectByPattern(true) },
+      {
+        label: active.groupByDate ? "Stop Grouping by Date" : "Group by Date Modified",
+        icon: "calendar",
+        run: () => active.setGroupByDate(!active.groupByDate),
+      },
       {
         label: active.showHidden ? "Hide Hidden Files" : "Show Hidden Files",
         icon: "eye",
-        shortcut: `${MOD}Shift+.`,
+        shortcut: keyOf("hidden"),
         run: () => (active.showHidden = !active.showHidden),
       },
       "separator",
-      { label: "Compare & Sync Folders…", icon: "sync", shortcut: `${MOD}Shift+Y`, run: compareFolders },
+      { label: "Compare & Sync Folders…", icon: "sync", shortcut: keyOf("compareFolders"), run: compareFolders },
       { label: isFavorite ? "Remove from Favorites" : "Add to Favorites", icon: "star", run: toggleFavorite },
     ];
   }
@@ -1341,78 +1579,65 @@
     activity = [];
   }
 
-  /** Shift+↑/↓: mark the items the cursor passes over. */
-  function extendSelection(delta: number) {
+  /** Shift+arrows: mark the items the cursor passes over. `rows` moves by
+   *  rows (↑/↓) rather than by items. */
+  function extendSelection(delta: number, rows = false) {
     if (active.current) active.selected.add(active.current.path);
-    active.moveCursor(delta);
+    if (rows) active.moveRow(delta);
+    else active.moveCursor(delta);
     if (active.current) active.selected.add(active.current.path);
+  }
+
+  /** Run a command by its id, as a shortcut does. */
+  function runCommand(id: string) {
+    keyCommands.find((c) => c.id === id)?.run();
   }
 
   function onkeydown(e: KeyboardEvent) {
     // A dialog, window or the server form is open: its keys are its own.
-    if (frozen || menu || dialog || passwordPrompt || editing !== undefined || importing || comparing || renaming || showPalette || showFind || showInsights || aboutPage) return;
-    const cmd = e.metaKey || e.ctrlKey;
-    if (cmd && e.shiftKey && e.key.toLowerCase() === "p") {
-      showPalette = true;
-      return e.preventDefault();
-    }
-    // Find files by name below the active folder.
-    if (cmd && e.shiftKey && e.key.toLowerCase() === "f") {
-      if (active.location) showFind = true;
-      return e.preventDefault();
-    }
-    // Not from the quick editor, where the key belongs to the text being edited.
-    if (cmd && !e.shiftKey && e.key.toLowerCase() === "f" && (e.target as HTMLElement | null)?.tagName !== "TEXTAREA") {
-      active.openFilter();
-      return e.preventDefault();
+    if (frozen || menu || dialog || passwordPrompt || editing !== undefined || importing || comparing || renaming || showPalette || showFind || checksumJob || showInsights || aboutPage || settingsPage || viewing || diffing) return;
+    // Shortcuts from Settings (or the defaults) for the palette's commands.
+    const hit = lookup(prefs.bindings, e, isMac);
+    const t = e.target as HTMLElement | null;
+    const inField = !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable);
+    if (hit && inField) {
+      // A few work while typing in a field (not in the quick editor for the
+      // filter, where the key belongs to the text being edited).
+      const where = FIELD_COMMANDS[hit.id];
+      if (where && worksInFields(hit.combo) && !(where === "noTextarea" && t?.tagName === "TEXTAREA")) {
+        runCommand(hit.id);
+        return e.preventDefault();
+      }
     }
     // Typing in the quick editor or another field: leave keys alone.
-    const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
-    const mod = e.metaKey || e.ctrlKey;
+    if (inField) return;
     const handled = () => e.preventDefault();
-    const group = groups[activeIndex];
     const icons = active.view === "icons";
     if (e.key === "Escape" && active.filterOpen) {
       active.closeFilter();
       return handled();
     }
-    if (e.ctrlKey && e.key === "Tab") {
-      group.cycle(e.shiftKey ? -1 : 1);
+    if (hit) {
+      runCommand(hit.id);
       return handled();
     }
-    if (mod && !e.shiftKey && e.key.toLowerCase() === "t") {
-      group.newTab();
+    const step = historyKey(e, isMac);
+    if (step) {
+      if (step === "back") active.back();
+      else active.forward();
       return handled();
     }
-    if (mod && !e.shiftKey && e.key.toLowerCase() === "w") {
-      group.closeTab();
-      return handled();
-    }
-    if (mod && !e.shiftKey && e.key.toLowerCase() === "i") {
-      showInspector = !showInspector;
-      return handled();
-    }
-    if (mod && (e.key === "1" || e.key === "2")) {
-      active.view = e.key === "1" ? "list" : "icons";
-      return handled();
-    }
-    if (e.altKey && e.shiftKey && e.key === "Enter") {
-      active.calculateSizes();
-      return handled();
-    }
+    // Moving the cursor and marking items: fixed keys.
     switch (e.key) {
-      case "Tab":
-        activeIndex = 1 - activeIndex;
-        return handled();
       case "ArrowDown":
-        if (e.shiftKey) extendSelection(icons ? active.columns : 1);
-        else active.moveCursor(icons ? active.columns : 1);
+        if (e.shiftKey) extendSelection(1, true);
+        else active.moveRow(1);
         return handled();
       case "ArrowUp":
-        if (mod) active.up();
-        else if (e.shiftKey) extendSelection(icons ? -active.columns : -1);
-        else active.moveCursor(icons ? -active.columns : -1);
+        // Ctrl/⌘ ↑ with Shift still opens the enclosing folder, as before.
+        if (e.metaKey || e.ctrlKey) active.up();
+        else if (e.shiftKey) extendSelection(-1, true);
+        else active.moveRow(-1);
         return handled();
       case "ContextMenu":
         menuFromKeyboard();
@@ -1424,12 +1649,6 @@
       case "ArrowRight":
         if (!icons) return;
         active.moveCursor(1);
-        return handled();
-      case "+":
-        selectByPattern(true);
-        return handled();
-      case "-":
-        selectByPattern(false);
         return handled();
       case "PageDown":
         active.moveCursor(20);
@@ -1446,10 +1665,6 @@
       case "Enter":
         if (active.current) active.activate(active.current);
         return handled();
-      case "Backspace":
-        if (mod) (e.altKey ? remove() : trash());
-        else active.up();
-        return handled();
       case " ":
       case "Insert":
         if (active.current) {
@@ -1459,59 +1674,10 @@
         }
         active.moveCursor(1);
         return handled();
-      case "F2":
-        if (e.shiftKey) multiRename();
-        else rename();
-        return handled();
       case "F10":
         if (!e.shiftKey) return;
         menuFromKeyboard();
         return handled();
-      case "F4":
-        editInEditor();
-        return handled();
-      case "F5":
-        transfer("copy");
-        return handled();
-      case "F6":
-        transfer("move");
-        return handled();
-      case "F7":
-        newFolder();
-        return handled();
-      case "F8":
-      case "Delete":
-        if (e.shiftKey) remove();
-        else trash();
-        return handled();
-    }
-    if (mod && e.key.toLowerCase() === "r") {
-      active.refresh();
-      return handled();
-    }
-    if (mod && e.key.toLowerCase() === "a") {
-      active.visible.forEach((it) => active.selected.add(it.path));
-      return handled();
-    }
-    if (mod && e.shiftKey && e.key.toLowerCase() === "y") {
-      compareFolders();
-      return handled();
-    }
-    if (mod && e.shiftKey && e.key.toLowerCase() === "t") {
-      openTerminal();
-      return handled();
-    }
-    if (mod && e.shiftKey && e.key.toLowerCase() === "d") {
-      compareFiles();
-      return handled();
-    }
-    if (mod && e.shiftKey && e.key.toLowerCase() === "l") {
-      toggleLinked();
-      return handled();
-    }
-    if (mod && e.shiftKey && e.key === ".") {
-      active.showHidden = !active.showHidden;
-      return handled();
     }
   }
 </script>
@@ -1550,7 +1716,7 @@
       <button onclick={compareFolders} aria-label="Compare & Sync" title="Compare & Sync: compare the two panes' folders and sync them ({MOD}Shift Y)"
         ><Icon name="sync" /></button
       >
-      <button onclick={compareFiles} aria-label="Compare Files" title="Compare Files: open two files in your compare app ({MOD}Shift D)"
+      <button onclick={compareFiles} aria-label="Compare Files" title="Compare Files: the two marked files, or the file under the cursor in each pane ({MOD}Shift D)"
         ><Icon name="compare-files" /></button
       >
       <button
@@ -1585,6 +1751,13 @@
       <button aria-pressed={active.view === "icons"} onclick={() => (active.view = "icons")} aria-label="Icon view" title="Icon view (Ctrl/⌘ 2)"
         ><Icon name="grid" /></button
       >
+      <button
+        aria-pressed={active.groupByDate}
+        onclick={() => active.setGroupByDate(!active.groupByDate)}
+        aria-label="Group by date"
+        data-testid="group-by-date"
+        title={active.groupByDate ? "Stop grouping by date" : "Group by date modified: Today, Yesterday, Last week…"}><Icon name="calendar" /></button
+      >
     </div>
     <div class="group" inert={frozen}>
       <button onclick={() => selectByPattern(true)} aria-label="Select" title="Select by name or extension (+). Deselect with −."><Icon name="select" /></button>
@@ -1617,6 +1790,7 @@
       <button class="heart" onclick={() => (aboutPage = "donate")} aria-label="Donate" title="Support Dual Pal with a donation"
         ><Icon name="heart" /></button
       >
+      <button onclick={() => openSettings()} aria-label="Settings" title="Settings: theme, panes, apps and shortcuts (Ctrl/⌘ ,)"><Icon name="settings" /></button>
       <button onclick={() => (aboutPage = "about")} aria-label="About" title="About Dual Pal, help and support"><Icon name="help" /></button>
     </div>
   </div>
@@ -1640,7 +1814,14 @@
       current={active.location}
       onopen={(loc) => active.open(loc)}
       onremovefavorite={async (loc) => (favorites = await api.removeFavorite(loc))}
-      onreorder={async (from, to) => (favorites = await api.reorderFavorites(from, to))}
+      onreorder={async (from, to) => {
+        try {
+          favorites = await api.reorderFavorites(from, to);
+        } catch {
+          // The list changed underneath (e.g. in another window): show it as it is.
+          favorites = await api.favorites();
+        }
+      }}
       {connections}
       {connecting}
       onconnect={(c, path) => connectTo(c, path)}
@@ -1694,6 +1875,7 @@
           onfocus={() => (activeIndex = i)}
           oncontext={openMenu}
           ondrop={dropped}
+          search={findSession}
         />
       {/each}
     </main>
@@ -1713,6 +1895,7 @@
     sessions={editSessions}
     onstop={stopEditing}
     onupload={(id) => api.uploadEditSession(id).catch((e) => (notice = errorMessage(e)))}
+    onresolve={(id, overwrite) => resolveEditConflict(id, overwrite)}
   />
     <div class="ops">
       <OperationsPanel
@@ -1773,7 +1956,9 @@
     {nameOf}
     onclose={() => (comparing = null)}
     onsavefavorite={saveSync}
-    oncomparefiles={(l, r) => api.compareFiles(l, r)}
+    paused={!!diffing}
+    refresh={diffSaves}
+    oncomparefiles={openCompare}
   />
 {/if}
 
@@ -1809,6 +1994,9 @@
 {#if showFind && active.location}
   <FindDialog
     location={active.location}
+    session={findSession}
+    showHidden={active.showHidden}
+    onfeed={feedResults}
     onclose={() => (showFind = false)}
     onopen={async (hit) => {
       showFind = false;
@@ -1818,12 +2006,43 @@
   />
 {/if}
 
+{#if settingsPage}
+  <SettingsDialog start={settingsPage} commands={keyCommandList} {diffTools} mac={isMac} onclose={() => (settingsPage = null)} />
+{/if}
+
+{#if checksumJob && checksumJob.kind === "calculate"}
+  <ChecksumDialog
+    folder={checksumJob.folder}
+    names={checksumJob.names}
+    onclose={() => (checksumJob = null)}
+    onsaved={() => allPanes().forEach((p) => p.refresh())}
+  />
+{:else if checksumJob && checksumJob.kind === "verify"}
+  <VerifyDialog file={checksumJob.file} onclose={() => (checksumJob = null)} />
+{/if}
+
 {#if aboutPage}
   <AboutDialog start={aboutPage} onclose={() => (aboutPage = null)} />
 {/if}
 
 <UpdateBar />
 
+
+{#if viewing}
+  <Viewer location={viewing.location} entry={viewing.entry} onclose={() => (viewing = null)} />
+{/if}
+
+{#if diffing}
+  <DiffView
+    left={diffing.left}
+    right={diffing.right}
+    {nameOf}
+    onpending={(p) => (diffPending = p)}
+    onclose={() => (diffing = null)}
+    onsaved={() => diffSaves++}
+    onexternal={(l, r) => api.compareFiles(l, r)}
+  />
+{/if}
 
 {#if showInsights}
   <Insights {nameOf} onclose={() => (showInsights = false)} />

@@ -21,9 +21,13 @@ crates/dualpal-core   Platform-independent Rust core (no Tauri dependency)
   src/ops/            Operation queue: copy, move, delete, rename, create folder
   src/activity.rs     Persistent activity log (JSON lines) and insights
   src/compare.rs      Folder comparison on any two file systems
+  src/checksum.rs     MD5, SHA-1, SHA-256 and XXH128 checksums; checksum files and verification
   src/sync.rs         One-way and two-way sync with per-pair history
   src/rename.rs       Multi Rename rules and presets
+  src/diff.rs         Built-in file compare: line diff, copying changes, saving
   src/difftools.rs    External file compare apps
+  src/viewer.rs       File viewer: encodings, streamed search, open files (pages via vfs/range.rs)
+  src/session.rs      The last session's tabs, folders and layout
 src-tauri/            Tauri shell: commands + progress events wiring the core to the UI
 ui/                   Svelte 5 + TypeScript front end (built with Vite)
 ```
@@ -67,8 +71,9 @@ npm run test:unit                    # L5 UI unit/component tests
 ## Mouse
 
 - **Click** an item to put the cursor on it; **Ctrl/⌘-click** marks several, **Shift-click** marks a range. Operations act on all marked items, or on the item under the cursor when none are marked.
-- **Right-click** an item for its menu: open, edit, copy or move to the other pane, rename, compress, copy path, compare, trash or delete. With several items marked, the menu acts on all of them. Right-click empty space for new folder, refresh, select and more.
+- **Right-click** an item for its menu: open, edit, copy or move to the other pane, rename, compress, copy path, compare, checksums, trash or delete. With several items marked, the menu acts on all of them. Right-click empty space for new folder, refresh, select and more.
 - **Drag** items to the other pane, or onto a folder in either pane, to copy them there. Hold **Shift** when you let go to move instead; **Esc** cancels. Files dragged in from Explorer or Finder are copied to the folder they are dropped on.
+- **Side buttons** on a mouse go back and forward in the pane under the pointer. Each pane remembers the folders it has shown (up to 100, servers included); a folder that is gone, or on a server that is no longer connected, is skipped with a notice.
 - **Drag the divider** between the panes to make one wider. Double-click it to make them equal again; the width is remembered. With the divider focused, the arrow keys move it (Shift for bigger steps).
 
 ## Keyboard
@@ -79,6 +84,7 @@ npm run test:unit                    # L5 UI unit/component tests
 | ↑ ↓ / Page Up / Page Down / Home / End | Move cursor |
 | Enter | Open folder, or open file in its default app |
 | Backspace, Ctrl/⌘ ↑ | Enclosing folder |
+| Alt ← / Alt →, ⌘[ / ⌘] on macOS | Back / forward in the active pane (also Go Back / Go Forward in the command palette) |
 | Space / Insert | Mark item |
 | Space on a folder | Mark it and calculate its size (shown in the Size column and the Info panel) |
 | Alt Shift Enter | Calculate the sizes of all folders in the pane |
@@ -87,6 +93,8 @@ npm run test:unit                    # L5 UI unit/component tests
 | Menu key / Shift F10 | Menu for the item under the cursor |
 | F2 | Rename |
 | Shift F2 | Multi Rename the marked items |
+| F3 | View the file under the cursor as text, hex or image (see *Viewing files*); Esc or F3 closes it |
+| 1 / 2 / 3, Ctrl/⌘ F, F3 / Shift F3 (in the viewer) | Text / hex / image or media view; find in the file; next / previous match (also Enter / Shift Enter) |
 | F4 | Edit in your preferred editor (files on servers upload again when saved) |
 | F5 / F6 | Copy / move to the other pane |
 | F7 | New folder |
@@ -94,7 +102,8 @@ npm run test:unit                    # L5 UI unit/component tests
 | Shift F8 / Shift Delete | Delete permanently (asks first) |
 | + / − | Select / deselect by name pattern (e.g. `*.jpg; *.png`) |
 | Ctrl/⌘ F | Filter the list by name (`*` and `?` as wildcards); Enter moves to the list, Esc clears |
-| Ctrl/⌘ Shift F | Find files and folders by name below the current folder; matches appear as they are found |
+| Ctrl/⌘ Shift F | Find files and folders below the current folder by name, text inside, size or date; matches appear as they are found (see [Find](#find)) |
+| Ctrl/⌘ Enter (in Find) | Show the matches in the active pane as a flat list; Backspace returns to the folder |
 | Ctrl/⌘ 1 / Ctrl/⌘ 2 | List / icon view |
 | Ctrl/⌘ T, Ctrl/⌘ W | New tab / close tab |
 | Ctrl Tab, Ctrl Shift Tab | Next / previous tab |
@@ -105,8 +114,40 @@ npm run test:unit                    # L5 UI unit/component tests
 | Ctrl/⌘ Shift P | Command palette: find any command, server, favorite or sync (also the ⌘-shaped toolbar button) |
 | Ctrl/⌘ Shift T | Open a terminal in the current local folder (Windows Terminal, else PowerShell; Terminal on macOS; `$TERMINAL` or a common terminal on Linux) |
 | Ctrl/⌘ Shift Y | Compare & Sync the folders of both panes |
-| Ctrl/⌘ Shift D | Compare two files in your compare app |
+| Ctrl/⌘ Shift D | Compare two files side by side: the two marked files, or the file under the cursor in each pane (see *Comparing files*) |
+| Alt ↓ / Alt ↑, F7 / Shift F7, Alt → / Alt ← (in file compare) | Next / previous change; copy the current change to the right / left |
 | Ctrl/⌘ Shift L | Synchronized browsing on / off |
+| Ctrl/⌘ , | Settings (also in the command palette, and in the app menu on macOS) |
+
+These are the default keys. Any command in the command palette can get its own keys under **Settings → Keyboard**; the palette shows the keys in use.
+
+## Settings
+
+Open **Settings** with Ctrl/⌘ , (comma), the gear button in the toolbar, *Settings…* in the command palette, or *Dual Pal → Settings…* on macOS. Changes apply at once and are kept in `settings.json` in the app data folder.
+
+- **Appearance**: theme (follow the system, light or dark), text size (small, normal, large) and the height of the rows in the file lists (normal or compact).
+- **Panes**: show hidden files in every pane, which list view columns to show (Size, Date Modified), and what each pane opens at start: where it was last time, with its tabs (the default, see Last session), the home folder, or a folder you choose. A pane starts in the home folder when its folder is gone.
+- **Apps**: the editor used by Edit (F4), the compare app used by Compare Files, and whether to check for updates automatically. *Choose Editor…*, *Choose Compare App…* and the About window still work too.
+- **Keyboard**: every command of the command palette with its keys. Click a key, or **+** to add one, then press the new keys (Esc stops). A key another command already has asks before it moves over. **Reset** puts one command back on its default keys, **Reset All** all of them. The keys that move the cursor and mark items (arrows, Page Up/Down, Home, End, Enter, Space, Insert, Esc, the Menu key and Shift F10) cannot be changed.
+
+## Viewing files
+
+**F3** (or *View* in the item menu or the command palette) opens the file under the cursor in the viewer, from this computer or any server or bucket. Big files open at once: only the part on screen is read, so a 1 GB log scrolls as easily as a small one.
+
+- **Text** (1) shows the file in a monospace font with line numbers, optionally wrapping long lines. The encoding is detected (UTF-8, UTF-16 with or without a byte order mark, otherwise Windows-1252) and can be changed in the toolbar, also to Latin-1.
+- **Hex** (2) shows the offset, 16 bytes per row and the same bytes as ASCII. Files that are not text open here.
+- **Image**, **PDF**, **Video** or **Audio** (3) shows the file as in the preview panel. Files on servers are downloaded for this, up to 64 MB.
+- **Find** (Ctrl/⌘ F) searches the whole file, not just the part on screen, from the top of the screen down. Enter or F3 goes to the next match, Shift Enter or Shift F3 to the previous one; *Ignore case* applies to Latin letters. In hex view, a search like `4F 4B` finds those bytes. A long search on a big file can be stopped.
+- The scroll bar on the right moves through the whole file; Home and End go to its start and end. Line numbers after a jump are counted for files on this computer; on servers they show again from the start of the file.
+
+## Find
+
+**Ctrl/⌘ Shift F** searches the current folder and everything below it, on this computer or on a server. Matches appear as they are found, shallowest first, and the search can be stopped at any time.
+
+- **Name**: part of a name (`report`), or masks such as `*.rs;*.toml` (a mask with `*` or `?` matches the whole name). Leave it empty to search by text, size or date alone.
+- **Containing text**: finds files with that text in them and shows the first matching line. Files are read in pieces, so big files are fine. Files that look binary (a NUL byte in the first 8 KB) are skipped unless *Search binary files* is on. On servers each file has to be downloaded, so files over 10 MB are not searched for text (the status line says how many were left out).
+- **Options**: *Ignore case*, *Regex in name* and *Regex in text* (regular expressions; text is matched one line at a time), *Files only* or *Folders only*, *Hidden items* (on when the pane shows hidden files), a size range (`500 KB` to `2 MB`), and the modified date (today, the last 7 or 30 days, or on/after or before a day). `.git`, `node_modules` and similar tool folders are not searched inside.
+- **Show in pane** (or **Ctrl/⌘ Enter**) puts the matches into the active pane as a flat list, each with its path below the folder searched. Copy, move, delete, view and open them as usual; *Show in Folder* in the right-click menu opens the folder of a match. While the search is still running, new matches join the list and a bar at the top shows its progress with *Stop*. Backspace, Back or opening a folder goes back to browsing. Closing the dialog does not stop the search: open it again to see where it is.
 
 ## Operations
 
@@ -133,7 +174,7 @@ Add servers with **+** next to *Servers* in the sidebar. Double-click a server (
 - **Import from other apps**: in the server dialog, *Import from WinSCP, FileZilla or Cyberduck…* reads a WinSCP `.ini` export, FileZilla's `sitemanager.xml` or a Cyberduck `.duck` bookmark file. You see the servers found and why any were skipped, then tick the ones to add. Passwords are kept in the system keychain only when the export holds one that can be read; otherwise the server is added without one. Dual Pal never reads or changes the other app's files.
 - Press ★ while browsing a server to add that folder to the server's own favorites, shown under it in the sidebar.
 - Copy and move work between any two panes: local ↔ server, server ↔ server.
-- **Edit** (F4) or double-click opens a server file in an app; each save is uploaded back. Set the app with **Editor…** in the toolbar. The *Editing* bar shows the files being watched.
+- **Edit** (F4) or double-click opens a server file in an app; each save is uploaded back. Set the app with **Editor…** in the toolbar. The *Editing* bar shows the files being watched. If the file changed on the server since you opened it, a save is not uploaded: the bar shows the conflict and lets you *Overwrite server copy* or *Skip this save* (your local copy keeps its edits either way).
 - Copies to and from servers write each file under a hidden temporary name and rename it when it is complete, so a target never holds half a file. Several files copy at once (two on FTP servers, which often limit connections), and a copy cut off by a dropped connection reconnects and carries on where it stopped (on WebDAV and S3 it starts that file again).
 
 Integration tests against real servers run when `DUALPAL_TEST_SFTP`, `DUALPAL_TEST_FTP`, `DUALPAL_TEST_FTPS`, `DUALPAL_TEST_WEBDAV` or `DUALPAL_TEST_S3` are set. [docker/test-servers](docker/test-servers/README.md) has an SSH server, FTP/FTPS and WebDAV servers and an S3 emulator to run them against, which Linux CI starts:
@@ -151,20 +192,41 @@ The three arrow buttons in the toolbar keep the two panes' folders in sync while
 
 Folders on this computer are watched, so a change is synced within a couple of seconds. Servers, buckets and Windows network or WSL folders send no change notifications, so they are checked every 10 seconds. While auto-sync runs, the panes are locked and a bar shows what it is doing; click the lit button again, or *Stop*, to end it. Each sync appears under *Operations*.
 
+## Comparing files
+
+**Compare Files** compares the two marked files in a pane, or the file under the cursor in each pane (a file of the same name in the other pane wins). The files can be on this computer or any server or bucket; they are read directly, not downloaded first.
+
+- **Side by side** (the default) or **Inline** (removed lines, then added ones). Both sides scroll together. Changed lines are tinted, and the words that changed in them are marked more strongly. The bar on the right shows where the changes are; click it to go there.
+- **Next / Previous** (Alt ↓ / Alt ↑, or F7 / Shift F7) go from change to change; the toolbar counts them ("3 changes", "Change 2 of 3").
+- **Ignore whitespace**, **Ignore case** and **Ignore line endings** (CRLF, LF and a missing line feed at the end) compare again at once.
+- **→** and **←** next to a change copy it to the right or left side (Alt → / Alt ← for the current change). **Save** writes each side back to its file (an upload for files on servers), in its own encoding; closing with unsaved changes asks first. Other editing is not offered.
+- The encoding of each side is detected like in the viewer and can be changed in its header. Files that are not text are compared byte by byte ("Binary files differ"). Text files over 20 MB or 500,000 lines are not compared here; open them in your compare app.
+
+## Last session
+
+Dual Pal opens the way you left it. While it runs, it keeps `session.json` in the app data folder up to date with:
+
+- the tabs open on each side, the folder each one shows and which tab was in front;
+- each tab's view (list or icons), sort order and whether hidden files are shown;
+- the width of the two panes, whether the Info panel is shown and which pane had the focus.
+
+The window's size, position and maximized state are kept as well. At the next launch the tabs come back in place. A local folder that has since been deleted opens the nearest folder above it that still exists. Tabs on servers that are not connected yet, or on drives that are gone, are left out, and a side left with no tabs opens your home folder. A missing or damaged `session.json` simply starts with one tab per side in your home folder.
+
 ## Compare, sync and power tools
 
-- **Compare & Sync** compares the folders in the two panes (local or on any server) by size and date, size only, or content. Choose *Update →* (copy new and changed items to the right), *Mirror →* (make the right an exact copy) or *Two-way ⇄*. Every planned step can be changed before you press *Synchronize*, and deletions are confirmed first.
-- Two-way sync remembers each folder pair after it syncs, so it can tell a file deleted on one side from a new file on the other, and an edit on one side from an edit on both (a conflict, which is left for you to decide). The first sync of a pair never deletes. Servers that stamp uploads with their own time (S3) do not cause copies back and forth.
+- **Compare & Sync** compares the folders in the two panes (local or on any server) by size and date (size first, then the modified time), or by content. Choose *Update →* (copy new and changed items to the right), *Mirror →* (make the right an exact copy) or *Two-way ⇄*. Every planned step can be changed before you press *Synchronize*, and deletions are confirmed first.
+- Two-way sync remembers each folder pair after it syncs, so it can tell a file deleted on one side from a new file on the other, and an edit on one side from an edit on both (a conflict, which is left for you to decide). The first sync of a pair never deletes. Names that differ only in case (`Case.txt` and `case.txt`) are left as conflicts in every mode, so neither overwrites the other on a case-insensitive disk. Servers that stamp uploads with their own time (S3) do not cause copies back and forth.
 - **Save as Favorite** keeps the pair, mode and options under *Syncs* in the sidebar and in the command palette; servers are connected when you open one.
 - **Linked** (synchronized browsing): going into a folder, or up, in one pane does the same in the other.
-- **Compare Files** opens two files in your compare app (FileMerge, Beyond Compare, Kaleidoscope, VS Code, BBEdit, WinMerge, Meld, P4Merge…, found automatically; choose with *Choose Compare App…* in the command palette). Server files are downloaded first. In Compare & Sync, double-click a changed file.
+- **Compare Files** (Ctrl/⌘ Shift D) shows two files side by side, from this computer or any server (see *Comparing files* below). In Compare & Sync, double-click a changed file. *Open in external app…* hands the same files to your compare app (FileMerge, Beyond Compare, Kaleidoscope, VS Code, BBEdit, WinMerge, Meld, P4Merge…, found automatically; choose with *Choose Compare App…* in the command palette; server files are downloaded first). *Use External Compare App* in the palette makes Ctrl/⌘ Shift D open it directly.
 - **Multi Rename** renames the marked items with rules (replace text or a regular expression, change case, insert text with `{name}` `{ext}` `{parent}` `{date}` `{n}` tokens, numbering, remove characters, change extension) and shows every new name before it renames. Rule sets can be saved as presets; a few come built in. Swapping names between items works.
+- **Checksums** hash the marked items, or the one under the cursor, folders included, with MD5, SHA-1, SHA-256 or XXH128 (*Calculate Checksums…* in the menu or the command palette). Copy the list, or save it as a checksum file next to the files (`.md5`, `.sha1`, `.sha256` or `.xxh128`) in the standard `md5sum` layout. *Verify Checksums* on such a file lists each file it names as OK, FAILED (different) or MISSING, failures first. Files are read in pieces, so this works on servers and buckets too.
 - **Activity insights** (from the Activity tab or the palette) shows what was done per day, by kind and by place, transfer speed, the largest transfers and recent failures.
 
 ## Roadmap
 
 1. **Foundation** — Tauri app, VFS layer, operation queue, activity log. ✅
-2. **Dual-pane browser** — tabs, list/icon views, sidebar (devices, favorites), select by pattern or tag, compress, preview panel (audio/video, images, PDF, quick text edit), Move to Trash. ✅
+2. **Dual-pane browser** — tabs, list/icon views, sidebar (devices, favorites), select by pattern or tag, compress, preview panel (audio/video, images, PDF, quick text edit), F3 viewer for files of any size (text, hex, image), Move to Trash. ✅
 3. **Remote connections** — SFTP over SSH, FTP/FTPS, WebDAV and S3, each with nested favorites; edit remote files in your preferred editor with automatic upload on save. ✅
 4. **Compare & power tools** — folder compare and one/two-way sync (saved as favorites), synchronized browsing, external file compare tools, multi-rename presets, command palette, activity insights. ✅
 
@@ -189,7 +251,7 @@ Dual Pal looks for a new release at most once a day, a few seconds after it star
   Installs wait while file operations are running.
 - When neither is possible (no installer for this platform, or an install Dual Pal does not recognise), the bar offers **Download…**, which opens the release page.
 - **Skip this version** stops the automatic check from announcing that release; a newer one is announced as usual, and a manual check still shows it. **Later** hides the bar until the next check.
-- To turn the automatic check off, untick **Check for updates automatically** in the **About** window, or choose **Stop Checking for Updates Automatically** in the command palette.
+- To turn the automatic check off, untick **Check for updates automatically** in **Settings → Apps** or the **About** window, or choose **Stop Checking for Updates Automatically** in the command palette.
 
 Signed updates are read from `latest.json` on the newest GitHub release and verified against the public key built into the app, so only releases signed with the maintainer's key are installed that way. Set up signing (below) to use it; installer upgrades rely on GitHub's HTTPS and published digest instead.
 

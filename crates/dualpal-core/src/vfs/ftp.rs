@@ -340,9 +340,10 @@ impl FtpFs {
                 if let (Some(fp), Error::Connection(_)) = (fp, &e) {
                     if trusted.as_deref() != Some(fp.as_str()) {
                         return Err(match stored {
-                            Some(_) => Error::HostKeyChanged {
+                            Some(previous) => Error::HostKeyChanged {
                                 host: fs.p.host.clone(),
                                 fingerprint: fp,
+                                previous: Some(previous),
                             },
                             None => Error::UnknownHost {
                                 host: fs.p.host.clone(),
@@ -840,6 +841,12 @@ impl FileSystem for FtpFs {
 
     async fn open_read(&self, path: &str) -> Result<Reader> {
         self.open_read_at(path, 0).await
+    }
+
+    /// REST before RETR starts the download at the offset. A server that
+    /// did not announce REST is read from the start instead.
+    fn seekable_reads(&self) -> bool {
+        self.rest
     }
 
     async fn open_read_at(&self, path: &str, offset: u64) -> Result<Reader> {

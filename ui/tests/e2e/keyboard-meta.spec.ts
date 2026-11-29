@@ -21,6 +21,8 @@ const COVERED_BY: Record<string, string> = {
   "Menu key / Shift F10": "UI-KEY-008",
   "F2": "UI-KEY-009",
   "Shift F2": "UI-KEY-010",
+  "F3": "UI-KEY-040",
+  "1 / 2 / 3, Ctrl/⌘ F, F3 / Shift F3 (in the viewer)": "UI-KEY-041",
   "F4": "UI-KEY-011",
   "F5 / F6": "UI-KEY-012", // F6: UI-KEY-013
   "F7": "UI-KEY-014",
@@ -37,12 +39,16 @@ const COVERED_BY: Record<string, string> = {
   "Ctrl/⌘ Shift P": "UI-KEY-025",
   "Ctrl/⌘ Shift Y": "UI-KEY-026",
   "Ctrl/⌘ Shift D": "UI-KEY-027",
+  "Alt ↓ / Alt ↑, F7 / Shift F7, Alt → / Alt ← (in file compare)": "UI-KEY-045",
   "Ctrl/⌘ Shift L": "UI-KEY-028",
   "Ctrl/⌘ Shift F": "UI-KEY-031",
+  "Ctrl/⌘ Enter (in Find)": "UI-KEY-050",
   "Space on a folder": "UI-KEY-032",
   "Alt Shift Enter": "UI-KEY-033",
   "Ctrl/⌘ F": "UI-KEY-034",
   "Ctrl/⌘ Shift T": "UI-KEY-035",
+  "Ctrl/⌘ ,": "UI-KEY-037",
+  "Alt ← / Alt →, ⌘[ / ⌘] on macOS": "UI-KEY-036",
 };
 
 const root = join(here, "..", "..", "..");
