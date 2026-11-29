@@ -18,6 +18,7 @@ export const DEFAULT_KEYS: Readonly<Record<string, readonly string[]>> = {
   newFolder: ["F7"],
   rename: ["F2"],
   multiRename: ["Shift+F2"],
+  view: ["F3"],
   edit: ["F4"],
   terminal: ["Mod+Shift+T"],
   trash: ["F8", "Delete", "Mod+Backspace"],

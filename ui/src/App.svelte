@@ -48,6 +48,7 @@
   import AboutDialog from "./lib/AboutDialog.svelte";
   import { emailSupport, openProjectPage } from "./lib/about";
   import UpdateBar from "./lib/UpdateBar.svelte";
+  import Viewer from "./lib/viewer/Viewer.svelte";
   import { updates } from "./lib/updates.svelte";
   import { UPDATE_CHECK_DELAY_MS, UPDATE_RECHECK_POLL_MS, activeOperationCount } from "./lib/updates";
   import { SPLIT_DEFAULT, clampSplit, loadSplit, saveSplit, splitAt, splitForKey } from "./lib/split";
@@ -165,6 +166,8 @@
   /** The Checksums dialog: hash the items of a folder, or verify a checksum file. */
   let checksumJob = $state<{ kind: "calculate"; folder: Location; names: string[] } | { kind: "verify"; file: Location } | null>(null);
   let showInsights = $state(false);
+  /** The file open in the viewer (F3). */
+  let viewing = $state<{ location: Location; entry: Entry } | null>(null);
   let aboutPage = $state<"about" | "donate" | null>(null);
   /** The Settings screen, open at this section. */
   let settingsPage = $state<SettingsSection | null>(null);
@@ -271,7 +274,7 @@
   /** Open the Settings screen (also from the macOS app menu), unless another
    *  window is in the way. */
   function openSettings(section: SettingsSection = "appearance") {
-    if (frozen || dialog || passwordPrompt || editing !== undefined || importing || comparing || renaming || checksumJob) return;
+    if (frozen || dialog || passwordPrompt || editing !== undefined || importing || comparing || renaming || checksumJob || viewing) return;
     menu = null;
     showPalette = false;
     showFind = false;
@@ -924,6 +927,7 @@
       { id: "newFolder", group: "File", title: "New Folder", run: newFolder },
       { id: "rename", group: "File", title: "Rename", run: rename },
       { id: "multiRename", group: "File", title: "Multi Rename…", run: multiRename },
+      { id: "view", group: "File", title: "View", run: viewFile },
       { id: "edit", group: "File", title: "Edit in Editor", run: editInEditor },
       { id: "terminal", group: "File", title: "Open Terminal Here", run: openTerminal },
       { id: "compress", group: "File", title: "Compress into ZIP", run: compress },
@@ -1051,6 +1055,14 @@
   /** Open the marked files, or the file under the cursor, in the preferred editor. */
   async function editInEditor() {
     await openFiles(true);
+  }
+
+  /** Open the file under the cursor in the viewer (F3). */
+  function viewFile() {
+    const loc = active.location;
+    const entry = active.current;
+    if (!loc || !entry || entry.kind !== "file") return;
+    viewing = { location: { fs: loc.fs, path: entry.path }, entry };
   }
 
   /** Open the marked files (or the one under the cursor) in their apps, or
@@ -1272,6 +1284,9 @@
       ...(single?.kind === "dir" && active.location
         ? [{ label: "Open in New Tab", icon: "new-tab", run: () => openInNewTab(single) }]
         : []),
+      ...(single?.kind === "file"
+        ? [{ label: "View", icon: "eye", shortcut: "F3", run: viewFile }]
+        : []),
       {
         label: files.length > 1 ? `Edit ${files.length} Files` : "Edit in Editor",
         icon: "edit",
@@ -1436,7 +1451,7 @@
 
   function onkeydown(e: KeyboardEvent) {
     // A dialog, window or the server form is open: its keys are its own.
-    if (frozen || menu || dialog || passwordPrompt || editing !== undefined || importing || comparing || renaming || showPalette || showFind || checksumJob || showInsights || aboutPage || settingsPage) return;
+    if (frozen || menu || dialog || passwordPrompt || editing !== undefined || importing || comparing || renaming || showPalette || showFind || checksumJob || showInsights || aboutPage || settingsPage || viewing) return;
     // Shortcuts from Settings (or the defaults) for the palette's commands.
     const hit = lookup(prefs.bindings, e, isMac);
     const t = e.target as HTMLElement | null;
@@ -1850,6 +1865,10 @@
 
 <UpdateBar />
 
+
+{#if viewing}
+  <Viewer location={viewing.location} entry={viewing.entry} onclose={() => (viewing = null)} />
+{/if}
 
 {#if showInsights}
   <Insights {nameOf} onclose={() => (showInsights = false)} />
