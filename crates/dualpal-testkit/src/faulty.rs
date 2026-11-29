@@ -48,19 +48,28 @@ struct State {
     /// Every write fails to open, as on a full disk.
     broken: AtomicBool,
     latency: Mutex<HashMap<FaultOp, Duration>>,
-    fail_next: Mutex<Vec<(FaultOp, Error)>>,
+    /// Faults to inject: the op, how many of its calls to let through
+    /// first, and the error.
+    fail_next: Mutex<Vec<(FaultOp, usize, Error)>>,
     open_writers: AtomicUsize,
     most_writers: AtomicUsize,
     resumed: Mutex<Vec<u64>>,
     reads: AtomicUsize,
     /// 0 = use the wrapped backend, 1 = force true, 2 = force false.
     resumable: AtomicU64,
+    /// 0 = use the wrapped backend, 1 = force true, 2 = no seeking: reads
+    /// at an offset stream the file from the start and skip.
+    seekable: AtomicU64,
     atomic: AtomicU64,
     /// 0 = use the wrapped backend.
     parallel: AtomicUsize,
     rename_replaces: AtomicBool,
     /// How long every new writer waits before taking its first byte.
     write_delay: Mutex<Option<Duration>>,
+    /// Every writer flips the bits of the first byte it is given.
+    corrupt: AtomicBool,
+    /// 0 = use the wrapped backend, 1 = force true, 2 = force false.
+    checksum_reads: AtomicU64,
 }
 
 impl<F: FileSystem> FaultyFs<F> {
@@ -78,10 +87,13 @@ impl<F: FileSystem> FaultyFs<F> {
                 resumed: Mutex::new(Vec::new()),
                 reads: AtomicUsize::new(0),
                 resumable: AtomicU64::new(0),
+                seekable: AtomicU64::new(0),
                 atomic: AtomicU64::new(0),
                 parallel: AtomicUsize::new(0),
                 rename_replaces: AtomicBool::new(true),
                 write_delay: Mutex::new(None),
+                corrupt: AtomicBool::new(false),
+                checksum_reads: AtomicU64::new(0),
             }),
         }
     }
@@ -112,7 +124,12 @@ impl<F: FileSystem> FaultyFs<F> {
 
     /// Fail the next call of `op` with `err`.
     pub fn fail_next(&self, op: FaultOp, err: Error) {
-        self.state.fail_next.lock().unwrap().push((op, err));
+        self.fail_later(op, 0, err);
+    }
+
+    /// Let `skip` calls of `op` through, then fail the next one with `err`.
+    pub fn fail_later(&self, op: FaultOp, skip: usize, err: Error) {
+        self.state.fail_next.lock().unwrap().push((op, skip, err));
     }
 
     /// Sleep before every call of `op`.
@@ -159,9 +176,30 @@ impl<F: FileSystem> FaultyFs<F> {
             .store(if yes { 1 } else { 2 }, Ordering::SeqCst);
     }
 
+    /// Whether reads can start at an offset. `false` makes `open_read_at`
+    /// stream from the start and skip, like a backend without seeking.
+    pub fn set_seekable(&self, yes: bool) {
+        self.state
+            .seekable
+            .store(if yes { 1 } else { 2 }, Ordering::SeqCst);
+    }
+
     pub fn set_atomic_writes(&self, yes: bool) {
         self.state
             .atomic
+            .store(if yes { 1 } else { 2 }, Ordering::SeqCst);
+    }
+
+    /// Every writer from now on spoils the first byte it writes, as a bad
+    /// disk or link would, so that a checked copy finds a mismatch.
+    pub fn corrupt_writes(&self, yes: bool) {
+        self.state.corrupt.store(yes, Ordering::SeqCst);
+    }
+
+    /// Whether copies here are checked by checksum (true) or by size.
+    pub fn set_checksum_reads(&self, yes: bool) {
+        self.state
+            .checksum_reads
             .store(if yes { 1 } else { 2 }, Ordering::SeqCst);
     }
 
@@ -187,9 +225,13 @@ impl<F: FileSystem> FaultyFs<F> {
             tokio::time::sleep(delay).await;
         }
         let mut queue = self.state.fail_next.lock().unwrap();
-        if let Some(i) = queue.iter().position(|(o, _)| *o == op) {
-            let (_, err) = queue.remove(i);
-            return Err(err);
+        if let Some(i) = queue.iter().position(|(o, _, _)| *o == op) {
+            if queue[i].1 > 0 {
+                queue[i].1 -= 1;
+            } else {
+                let (_, _, err) = queue.remove(i);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -204,6 +246,7 @@ impl<F: FileSystem> FaultyFs<F> {
         let delay = *self.state.write_delay.lock().unwrap();
         Box::new(CountingWriter {
             inner,
+            corrupt: self.state.corrupt.load(Ordering::SeqCst),
             delay: delay.map(|d| Box::pin(tokio::time::sleep(d))),
             budget,
             state: self.state.clone(),
@@ -221,6 +264,8 @@ impl<F: FileSystem> FaultyFs<F> {
 
 struct CountingWriter {
     inner: Writer,
+    /// Spoil the next byte written (then clear).
+    corrupt: bool,
     /// Waited out before the first byte is written.
     delay: Option<Pin<Box<tokio::time::Sleep>>>,
     budget: u64,
@@ -243,6 +288,16 @@ impl AsyncWrite for CountingWriter {
         if let Some(d) = self.delay.as_mut() {
             std::task::ready!(d.as_mut().poll(cx));
             self.delay = None;
+        }
+        if self.corrupt && !buf.is_empty() {
+            let spoiled = [!buf[0]];
+            let r = Pin::new(&mut self.inner).poll_write(cx, &spoiled);
+            if let Poll::Ready(Ok(n)) = r {
+                if n == 1 {
+                    self.corrupt = false;
+                }
+            }
+            return r;
         }
         if self.budget != NEVER {
             if self.budget == 0 {
@@ -355,8 +410,30 @@ impl<F: FileSystem> FileSystem for FaultyFs<F> {
     async fn open_read_at(&self, path: &str, offset: u64) -> Result<Reader> {
         self.before(FaultOp::OpenReadAt).await?;
         self.state.reads.fetch_add(1, Ordering::SeqCst);
-        let reader = self.inner.open_read_at(path, offset).await?;
+        let reader = if self.state.seekable.load(Ordering::SeqCst) == 2 {
+            use tokio::io::AsyncReadExt;
+            let mut r = self.inner.open_read(path).await?;
+            let skipped = tokio::io::copy(&mut (&mut r).take(offset), &mut tokio::io::sink())
+                .await
+                .map_err(|e| Error::io(path, e))?;
+            if skipped < offset {
+                return Err(Error::Invalid(format!(
+                    "{path} is shorter than {offset} bytes"
+                )));
+            }
+            r
+        } else {
+            self.inner.open_read_at(path, offset).await?
+        };
         Ok(Box::new(CountingReader { inner: reader }))
+    }
+
+    fn seekable_reads(&self) -> bool {
+        match self.state.seekable.load(Ordering::SeqCst) {
+            1 => true,
+            2 => false,
+            _ => self.inner.seekable_reads(),
+        }
     }
 
     async fn open_write(&self, path: &str) -> Result<Writer> {
@@ -403,6 +480,14 @@ impl<F: FileSystem> FileSystem for FaultyFs<F> {
             1 => true,
             2 => false,
             _ => self.inner.atomic_writes(),
+        }
+    }
+
+    fn checksum_reads(&self) -> bool {
+        match self.state.checksum_reads.load(Ordering::SeqCst) {
+            1 => true,
+            2 => false,
+            _ => self.inner.checksum_reads(),
         }
     }
 

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{app, call, call_ok, local, TestApp};
+use common::{app, app_in, call, call_ok, local, TestApp};
 use serde_json::{json, Value};
 
 /// The set of commands exercised by the `CMD-*` tests below. CMD-000 fails when
@@ -28,6 +28,15 @@ fn tested_commands() -> HashSet<&'static str> {
         "cancel_operation",
         "operations",
         "clear_finished_operations",
+        "pause_operation",
+        "resume_operation",
+        "set_queue_paused",
+        "queue_paused",
+        "set_bandwidth_limit",
+        "set_operation_limit",
+        "failed_items",
+        "retry_failed",
+        "save_failure_report",
         "activity",
         "clear_activity",
         "volumes",
@@ -65,9 +74,11 @@ fn tested_commands() -> HashSet<&'static str> {
         "edit_sessions",
         "stop_edit_session",
         "upload_edit_session",
+        "resolve_edit_conflict",
         "preview_path",
         "settings",
         "save_settings",
+        "update_settings",
         "session",
         "save_session",
         "secrets_status",
@@ -94,6 +105,20 @@ fn tested_commands() -> HashSet<&'static str> {
         "open_archive",
         "cancel_open_archive",
         "close_archive",
+        "viewer_open",
+        "viewer_read",
+        "viewer_search",
+        "viewer_count_lines",
+        "viewer_cancel",
+        "viewer_close",
+        "diff_open",
+        "diff_lines",
+        "diff_set_options",
+        "diff_set_encoding",
+        "diff_apply",
+        "diff_save",
+        "diff_cancel",
+        "diff_close",
         "checksum_calculate",
         "checksum_verify",
         "cancel_checksum",
@@ -857,6 +882,15 @@ fn edit_sessions_and_stop() {
     )
     .unwrap_err();
     assert_eq!(err["kind"], "notFound", "{err}");
+
+    // So does resolving a conflict on one.
+    let err = call::<Value>(
+        &app,
+        "resolve_edit_conflict",
+        json!({ "id": uuid::Uuid::new_v4().to_string(), "overwrite": false }),
+    )
+    .unwrap_err();
+    assert_eq!(err["kind"], "notFound", "{err}");
 }
 
 /// CMD-023 — `preview_path` of a local file returns the same path.
@@ -889,6 +923,35 @@ fn settings_round_trip() {
     let settings: Value = call(&app, "settings", json!({})).unwrap();
     assert_eq!(settings["editor"], "/usr/bin/emacs");
     assert_eq!(settings["diffTool"], "meld {left} {right}");
+}
+
+/// CMD-043 — `update_settings` changes only the fields given and returns all.
+#[test]
+fn update_settings_merges() {
+    let TestApp { app, tmp: _tmp } = app();
+    call_ok(
+        &app,
+        "save_settings",
+        json!({ "settings": { "editor": "/usr/bin/emacs", "diffTool": null } }),
+    );
+    let next: Value = call(
+        &app,
+        "update_settings",
+        json!({ "patch": { "theme": "dark", "keyBindings": { "copy": ["Mod+Shift+C"] } } }),
+    )
+    .unwrap();
+    assert_eq!(next["theme"], "dark");
+    assert_eq!(next["editor"], "/usr/bin/emacs");
+    let settings: Value = call(&app, "settings", json!({})).unwrap();
+    assert_eq!(settings["keyBindings"]["copy"][0], "Mod+Shift+C");
+    assert_eq!(settings["fontSize"], "normal");
+    let err = call::<Value>(
+        &app,
+        "update_settings",
+        json!({ "patch": { "showHidden": 3 } }),
+    )
+    .unwrap_err();
+    assert_eq!(err["kind"], "invalid");
 }
 
 /// CMD-024b — session round trip: none at first, then what was saved, also
@@ -1382,6 +1445,485 @@ fn open_and_close_archive() {
     .unwrap_err();
     assert_eq!(bad["kind"], "invalid");
     call_ok(&app, "cancel_open_archive", json!({ "request": 99 }));
+}
+
+/// Poll `operations` until the one with `id` satisfies `done`.
+fn wait_op(app: &common::App, id: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let ops: Vec<Value> = call(app, "operations", json!({})).unwrap();
+        if let Some(op) = ops.into_iter().find(|o| o["id"] == id) {
+            if done(&op) {
+                return op;
+            }
+        }
+        assert!(Instant::now() < deadline, "operation {id} never got there");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn finished(op: &Value) -> bool {
+    matches!(
+        op["status"].as_str(),
+        Some("completed" | "failed" | "cancelled")
+    )
+}
+
+/// CMD-080 — pause, resume and the whole-queue pause; per-operation limit.
+#[test]
+fn pause_resume_and_queue_pause() {
+    let TestApp { app, tmp } = app();
+    let big = tmp.path().join("big.bin");
+    std::fs::write(&big, vec![3u8; 2 * 1024 * 1024]).unwrap();
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let id: String = call(
+        &app,
+        "enqueue_operation",
+        json!({
+            "operation": { "type": "copy", "sources": [local(&big.to_string_lossy())], "destination": local(&dst.to_string_lossy()) },
+            "options": { "limit": 512 * 1024 },
+        }),
+    )
+    .unwrap();
+    let paused: bool = call(&app, "pause_operation", json!({ "id": id })).unwrap();
+    assert!(paused);
+    let op = wait_op(&app, &id, |o| o["status"] == "paused");
+    assert_eq!(op["options"]["limit"], 512 * 1024);
+    let limited: bool = call(
+        &app,
+        "set_operation_limit",
+        json!({ "id": id, "bytesPerSec": null }),
+    )
+    .unwrap();
+    assert!(limited);
+
+    call_ok(&app, "set_queue_paused", json!({ "paused": true }));
+    assert!(call::<bool>(&app, "queue_paused", json!({})).unwrap());
+    let resumed: bool = call(&app, "resume_operation", json!({ "id": id })).unwrap();
+    assert!(resumed);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !finished(&wait_op(&app, &id, |_| true)),
+        "the queue is still paused"
+    );
+    call_ok(&app, "set_queue_paused", json!({ "paused": false }));
+    let op = wait_op(&app, &id, finished);
+    assert_eq!(op["status"], "completed", "{op}");
+    assert_eq!(
+        std::fs::read(dst.join("big.bin")).unwrap().len(),
+        2 * 1024 * 1024
+    );
+    let paused: bool = call(&app, "pause_operation", json!({ "id": id })).unwrap();
+    assert!(!paused, "finished operations can't be paused");
+}
+
+/// CMD-081 — the global bandwidth limit is kept in the settings.
+#[test]
+fn bandwidth_limit_is_saved_in_settings() {
+    let TestApp { app, tmp: _tmp } = app();
+    call_ok(
+        &app,
+        "set_bandwidth_limit",
+        json!({ "bytesPerSec": 1_048_576 }),
+    );
+    let s: Value = call(&app, "settings", json!({})).unwrap();
+    assert_eq!(s["bandwidthLimit"], 1_048_576);
+    call_ok(&app, "set_bandwidth_limit", json!({ "bytesPerSec": 0 }));
+    let s: Value = call(&app, "settings", json!({})).unwrap();
+    assert_eq!(s["bandwidthLimit"], Value::Null);
+}
+
+/// CMD-082 — copies saved by the last run come back paused and restored,
+/// and run only when resumed.
+#[test]
+fn saved_copies_come_back_paused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("a.txt");
+    std::fs::write(&src, "saved").unwrap();
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let id = "5f0c6a52-6a43-4a8e-9a57-5a0e7bd0c001";
+    let saved = json!({ "operations": [{
+        "id": id,
+        "operation": { "type": "copy", "sources": [local(&src.to_string_lossy())], "destination": local(&dst.to_string_lossy()) },
+        "options": { "verify": true },
+        "queuedMs": 1,
+    }]});
+    std::fs::write(data.join("queue.json"), saved.to_string()).unwrap();
+    let TestApp { app, tmp } = app_in(tmp);
+    let op = wait_op(&app, id, |_| true);
+    assert_eq!(op["status"], "paused");
+    assert_eq!(op["restored"], true);
+    assert_eq!(op["options"]["verify"], true);
+    assert!(!dst.join("a.txt").exists());
+    let resumed: bool = call(&app, "resume_operation", json!({ "id": id })).unwrap();
+    assert!(resumed);
+    let op = wait_op(&app, id, finished);
+    assert_eq!(op["status"], "completed", "{op}");
+    assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "saved");
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(tmp.path().join("data/queue.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["operations"], json!([]));
+}
+
+/// CMD-083 — an unattended copy lists its failures, saves them as a text
+/// file and retries them as a new operation.
+#[test]
+fn failed_items_report_and_retry() {
+    let TestApp { app, tmp } = app();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), "new a").unwrap();
+    std::fs::write(src.join("b.txt"), "new b").unwrap();
+    let dst = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(dst.join("a.txt"), "old a").unwrap();
+    let id: String = call(
+        &app,
+        "enqueue_operation",
+        json!({
+            "operation": { "type": "copy", "sources": [local(&src.join("a.txt").to_string_lossy()), local(&src.join("b.txt").to_string_lossy())], "destination": local(&dst.to_string_lossy()) },
+            "options": { "keepGoing": true },
+        }),
+    )
+    .unwrap();
+    let op = wait_op(&app, &id, finished);
+    assert_eq!(
+        (op["status"].as_str(), op["failed"].as_u64()),
+        (Some("completed"), Some(1)),
+        "{op}"
+    );
+    let items: Vec<Value> = call(&app, "failed_items", json!({ "id": id })).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["error"]["kind"], "alreadyExists");
+
+    let report = tmp.path().join("errors.txt");
+    call_ok(
+        &app,
+        "save_failure_report",
+        json!({ "id": id, "location": local(&report.to_string_lossy()) }),
+    );
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(text.contains("a.txt: already exists"), "{text}");
+    let again = call::<Value>(
+        &app,
+        "save_failure_report",
+        json!({ "id": id, "location": local(&report.to_string_lossy()) }),
+    )
+    .unwrap_err();
+    assert_eq!(
+        again["kind"], "alreadyExists",
+        "an existing file is not replaced"
+    );
+
+    let retry: String = call(
+        &app,
+        "retry_failed",
+        json!({ "id": id, "conflict": "overwrite" }),
+    )
+    .unwrap();
+    let op = wait_op(&app, &retry, finished);
+    assert_eq!(op["status"], "completed", "{op}");
+    assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "new a");
+    let none = call::<Value>(&app, "retry_failed", json!({ "id": retry })).unwrap_err();
+    assert_eq!(none["kind"], "invalid");
+}
+
+/// CMD-070 — find_files with criteria: text inside files comes back with a
+/// snippet in camelCase JSON, filters apply, and a bad regex is `invalid`.
+#[test]
+fn find_files_searches_contents_with_criteria() {
+    let TestApp { app, tmp } = app();
+    let dir = tmp.path().join("d");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/main.rs"),
+        "fn main() {\n    println!(\"Hello\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+    std::fs::write(dir.join("hello.bin"), b"\x00hello").unwrap();
+    std::fs::write(dir.join("notes.txt"), "hello there").unwrap();
+
+    let found: Value = call(
+        &app,
+        "find_files",
+        json!({
+            "location": local(&dir.to_string_lossy()),
+            "query": "*.rs;*.bin",
+            "criteria": { "content": "hello", "kind": "files", "maxSize": 1000 },
+            "request": 3
+        }),
+    )
+    .unwrap();
+    let hits = found["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{found}");
+    assert_eq!(hits[0]["name"], "main.rs");
+    assert_eq!(
+        hits[0]["snippet"],
+        json!({ "line": 2, "text": "println!(\"Hello\");" })
+    );
+    assert_eq!(found["filesRead"], 3);
+    assert_eq!(found["binary"], 1);
+
+    let bad = call::<Value>(
+        &app,
+        "find_files",
+        json!({
+            "location": local(&dir.to_string_lossy()),
+            "query": "",
+            "criteria": { "content": "(", "contentRegex": true },
+            "request": 4
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(bad["kind"], "invalid");
+}
+
+/// CMD-050 — viewer_open detects the encoding; viewer_read returns raw bytes
+/// for a range, empty past the end; viewer_close forgets the file.
+#[test]
+fn viewer_open_read_close() {
+    let TestApp { app, tmp } = app();
+    let path = tmp.path().join("v.txt");
+    let mut data = b"\xEF\xBB\xBF".to_vec();
+    data.extend((0..2000).flat_map(|i| format!("line {i}\n").into_bytes()));
+    std::fs::write(&path, &data).unwrap();
+
+    let file: Value = call(
+        &app,
+        "viewer_open",
+        json!({ "location": local(&path.to_string_lossy()) }),
+    )
+    .unwrap();
+    assert_eq!(file["size"], data.len() as u64);
+    assert_eq!(file["detected"]["encoding"], "utf-8");
+    assert_eq!(file["detected"]["bom"], 3);
+    assert_eq!(file["detected"]["binary"], false);
+    assert_eq!(file["seekable"], true);
+    let session = file["session"].as_u64().unwrap();
+
+    let bytes: Vec<u8> = call(
+        &app,
+        "viewer_read",
+        json!({ "session": session, "offset": 3, "length": 7 }),
+    )
+    .unwrap();
+    assert_eq!(bytes, b"line 0\n");
+    let past: Vec<u8> = call(
+        &app,
+        "viewer_read",
+        json!({ "session": session, "offset": 1_000_000, "length": 7 }),
+    )
+    .unwrap();
+    assert!(past.is_empty());
+
+    call_ok(&app, "viewer_close", json!({ "session": session }));
+    let err = call::<Vec<u8>>(
+        &app,
+        "viewer_read",
+        json!({ "session": session, "offset": 0, "length": 7 }),
+    )
+    .unwrap_err();
+    assert_eq!(err["kind"], "invalid");
+
+    let missing = call::<Value>(
+        &app,
+        "viewer_open",
+        json!({ "location": local(&tmp.path().join("nope").to_string_lossy()) }),
+    )
+    .unwrap_err();
+    assert_eq!(missing["kind"], "notFound");
+}
+
+/// CMD-051 — viewer_search finds bytes forwards and backwards (null when
+/// there are none); viewer_count_lines counts line feeds; cancelling an
+/// unknown request is a no-op; UTF-16 text searches fold whole code units.
+#[test]
+fn viewer_search_and_count_lines() {
+    let TestApp { app, tmp } = app();
+    let path = tmp.path().join("s.txt");
+    std::fs::write(&path, "alpha\nBeta\ngamma beta\n").unwrap();
+    let file: Value = call(
+        &app,
+        "viewer_open",
+        json!({ "location": local(&path.to_string_lossy()) }),
+    )
+    .unwrap();
+    let session = file["session"].as_u64().unwrap();
+    let find = |from: u64, backward: bool, ignore_case: bool| {
+        call::<Option<u64>>(
+            &app,
+            "viewer_search",
+            json!({
+                "session": session, "request": 1, "needle": b"beta".to_vec(),
+                "from": from, "backward": backward, "ignoreCase": ignore_case,
+            }),
+        )
+        .unwrap()
+    };
+    assert_eq!(find(0, false, false), Some(17));
+    assert_eq!(find(0, false, true), Some(6));
+    assert_eq!(find(17, true, true), Some(6));
+    assert_eq!(find(18, false, false), None);
+
+    let lines: u64 = call(
+        &app,
+        "viewer_count_lines",
+        json!({ "session": session, "request": 2, "upto": 12, "encoding": "utf-8" }),
+    )
+    .unwrap();
+    assert_eq!(lines, 2);
+    call_ok(&app, "viewer_cancel", json!({ "request": 99 }));
+
+    // A UTF-16 text search folds whole code units: "Ł" (41 01) is not "š".
+    let wide = tmp.path().join("w.txt");
+    std::fs::write(&wide, [0x41, 0x01, 0x61, 0x01]).unwrap();
+    let file: Value = call(
+        &app,
+        "viewer_open",
+        json!({ "location": local(&wide.to_string_lossy()) }),
+    )
+    .unwrap();
+    let found: Option<u64> = call(
+        &app,
+        "viewer_search",
+        json!({
+            "session": file["session"], "request": 3, "needle": [0x61, 0x01],
+            "from": 0, "backward": false, "ignoreCase": true, "encoding": "utf-16le",
+        }),
+    )
+    .unwrap();
+    assert_eq!(found, Some(2));
+}
+
+/// CMD-060 — diff_open compares two text files (hunks, sides), diff_lines
+/// gives lines with intra-line marks, diff_set_options and
+/// diff_set_encoding compare again; binary files come back as `binary`;
+/// diff_cancel of an unknown request is a no-op; a closed compare is
+/// `invalid`.
+#[test]
+fn diff_open_lines_and_options() {
+    let TestApp { app, tmp } = app();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    std::fs::write(&a, "same\nHello world\n").unwrap();
+    std::fs::write(&b, "same\nhello there\nadded\n").unwrap();
+    let out: Value = call(
+        &app,
+        "diff_open",
+        json!({
+            "request": 1,
+            "left": local(&a.to_string_lossy()),
+            "right": local(&b.to_string_lossy()),
+            "options": { "ignoreCase": false },
+            "encodings": null,
+        }),
+    )
+    .unwrap();
+    assert_eq!(out["kind"], "text");
+    let state = &out["state"];
+    assert_eq!(
+        state["hunks"],
+        json!([{ "leftStart": 1, "leftLen": 1, "rightStart": 1, "rightLen": 2 }])
+    );
+    assert_eq!(state["sides"][0]["encoding"], "utf-8");
+    assert_eq!(state["sides"][1]["lines"], 3);
+    let session = state["session"].as_u64().unwrap();
+    let lines: Value = call(
+        &app,
+        "diff_lines",
+        json!({ "session": session, "side": "right", "from": 1, "count": 10 }),
+    )
+    .unwrap();
+    assert_eq!(lines[0]["text"], "hello there");
+    assert_eq!(lines[0]["eol"], "lf");
+    assert_eq!(lines[0]["marks"], json!([[0, 5], [6, 11]]));
+    assert_eq!(lines[1]["marks"], json!([]));
+
+    let state: Value = call(
+        &app,
+        "diff_set_options",
+        json!({ "session": session, "options": { "ignoreCase": true, "ignoreWhitespace": false, "ignoreLineEndings": false } }),
+    )
+    .unwrap();
+    assert_eq!(state["options"]["ignoreCase"], true);
+    let state: Value = call(
+        &app,
+        "diff_set_encoding",
+        json!({ "session": session, "side": "left", "encoding": "iso-8859-1" }),
+    )
+    .unwrap();
+    assert_eq!(state["sides"][0]["encoding"], "iso-8859-1");
+
+    call_ok(&app, "diff_cancel", json!({ "request": 99 }));
+    call_ok(&app, "diff_close", json!({ "session": session }));
+    let err = call::<Value>(
+        &app,
+        "diff_lines",
+        json!({ "session": session, "side": "left", "from": 0, "count": 1 }),
+    )
+    .unwrap_err();
+    assert_eq!(err["kind"], "invalid");
+
+    let bin = tmp.path().join("c.bin");
+    std::fs::write(&bin, [0u8, 1, 2]).unwrap();
+    let out: Value = call(
+        &app,
+        "diff_open",
+        json!({ "request": 2, "left": local(&a.to_string_lossy()), "right": local(&bin.to_string_lossy()) }),
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        json!({ "kind": "binary", "identical": false, "sizes": [17, 3] })
+    );
+}
+
+/// CMD-061 — diff_apply copies a change to one side and diff_save writes it
+/// to the file; a stale revision is `invalid`.
+#[test]
+fn diff_apply_and_save() {
+    let TestApp { app, tmp } = app();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    std::fs::write(&a, "one\ntwo\n").unwrap();
+    std::fs::write(&b, "one\n2\n").unwrap();
+    let out: Value = call(
+        &app,
+        "diff_open",
+        json!({ "request": 1, "left": local(&a.to_string_lossy()), "right": local(&b.to_string_lossy()) }),
+    )
+    .unwrap();
+    let session = out["state"]["session"].as_u64().unwrap();
+    let revision = out["state"]["revision"].as_u64().unwrap();
+    let state: Value = call(
+        &app,
+        "diff_apply",
+        json!({ "session": session, "revision": revision, "hunk": 0, "to": "right" }),
+    )
+    .unwrap();
+    assert_eq!(state["hunks"], json!([]));
+    assert_eq!(state["sides"][1]["dirty"], true);
+    let err = call::<Value>(
+        &app,
+        "diff_apply",
+        json!({ "session": session, "revision": revision, "hunk": 0, "to": "left" }),
+    )
+    .unwrap_err();
+    assert_eq!(err["kind"], "invalid");
+    let state: Value = call(
+        &app,
+        "diff_save",
+        json!({ "session": session, "side": "right" }),
+    )
+    .unwrap();
+    assert_eq!(state["sides"][1]["dirty"], false);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "one\ntwo\n");
 }
 
 /// CMD-041 — checksum_calculate hashes files and folders, checksum_save writes

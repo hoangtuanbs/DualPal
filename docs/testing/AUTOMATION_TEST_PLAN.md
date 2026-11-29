@@ -91,7 +91,7 @@ This document is written so that an AI coding agent (or a person) can implement 
 
 ### 2.3 Persistent files (app data folder)
 
-`favorites.json`, `connections.json` (no secrets), `settings.json`, `activity.jsonl`, `syncs.json`, `rename-presets.json`, `sync-state/` (two-way snapshots), `edits/` (unsent remote edits). Cache: `preview/` (cleared at start). These are the state an E2E test must isolate and may pre-seed.
+`favorites.json`, `connections.json` (no secrets), `settings.json`, `activity.jsonl`, `syncs.json`, `rename-presets.json`, `queue.json` (unfinished copies and moves), `sync-state/` (two-way snapshots), `edits/` (unsent remote edits). Cache: `preview/` (cleared at start). These are the state an E2E test must isolate and may pre-seed.
 
 ---
 
@@ -389,6 +389,7 @@ Each case runs in `unique_base(fs)`.
 | VFS-CON-028 | empty folders survive | P1 | NEW | S3 marker semantics: create empty dir, list parent shows it, remove_dir removes it |
 | VFS-CON-029 | display_name and id stable | P2 | NEW | |
 | VFS-CON-030 | errors serialise as `{kind, message}` | P0 | NEW | for each Error variant `serde_json::to_value` → snapshot (insta) |
+| VFS-CON-031 | `read_range` | P0 | NEW | bytes inside the file; cut at the end; empty at and past the end, for 0 bytes and for an empty file; a folder is an error |
 
 ### 8.2 Local backend, path helpers and archives — `VFS-LOC`, `VFS-PATH`, `VFS-WSL`, `VFS-ARC`, `VFS-TXT`
 
@@ -489,6 +490,28 @@ All in `crates/dualpal-core/tests/ops.rs` / `transfers.rs` (local + FaultyFs) un
 | OPS-Q-007 | OperationInfo JSON shape snapshot | P0 | NEW | insta |
 | OPS-Q-008 | 50 ops enqueued at once all finish | P1 | NEW | no deadlock, ≤ 2 running at any moment |
 
+**Transfer queue upgrades** — `crates/dualpal-core/tests/queue_upgrades.rs` (MemFs and FaultyFs; timing tests on tokio's paused clock or with tolerant bounds)
+
+| ID | Title | P | Status | Assert |
+|---|---|---|---|---|
+| QUEUE-001 | pause and resume mid-file | P0 | EXISTS: pause_and_resume_mid_file | paused after the chunk in flight: `bytes_done` frozen, status `paused`, partial file kept; resume finishes without reopening the file, content equal |
+| QUEUE-002 | a paused operation frees its slot; a queued one paused stays put | P0 | EXISTS: paused_operations_free_their_slot | max 1 slot: a new op runs while the first is paused; the paused queued op does not start until resumed |
+| QUEUE-003 | pause the whole queue | P1 | EXISTS: pause_the_whole_queue | running op pauses, queued op never starts, both finish after resume |
+| QUEUE-004 | copies survive a restart and resume mid-file | P0 | EXISTS: copies_survive_a_restart_and_resume_mid_file | `queue.json` holds the op, options and its partial file (other kinds not kept); a second queue restores it paused + restored, never runs by itself; resume continues at an offset > 0; store empty afterwards |
+| QUEUE-005 | non-resumable target restarts the file after a restart | P0 | EXISTS: restart_on_a_non_resumable_target_starts_the_file_again | no `open_write_at`, content equal, no temporary file left |
+| QUEUE-006 | discard a restored copy | P0 | EXISTS: discarding_a_restored_copy_cleans_up | status cancelled, partial file removed, store empty |
+| QUEUE-007 | restored op waits for its server | P1 | EXISTS: restored_operations_wait_for_their_server | `waitingFor` names the missing fs; after resume it starts once the fs is registered |
+| QUEUE-008 | `refresh_waiting` after a connect | P1 | EXISTS: refresh_waiting_notices_a_connected_server | |
+| QUEUE-009 | token bucket keeps to its rate | P0 | EXISTS: limiter_keeps_to_its_rate | paused clock: 10 × 500 B at 1000 B/s takes 5 s ± 0.1; saved-up time capped at 1 s; rate 0 never waits |
+| QUEUE-010 | global limit shared by running copies | P0 | EXISTS: global_limit_is_shared_by_running_copies | two 32 KiB copies at 32 KiB/s take ≈ 2 s together; an op limit of 0 ignores the global one |
+| QUEUE-011 | per-operation limit changed while running | P1 | EXISTS: operation_limit_changes_while_running | |
+| QUEUE-012 | verify catches a corrupt copy | P0 | EXISTS: verify_catches_a_corrupt_copy | FaultyFs `corrupt_writes`: status failed, "does not match", no target and no temporary file; unchecked copy completes |
+| QUEUE-013 | verify passes good copies; size-only where reads are expensive | P1 | EXISTS: verify_passes_good_copies_and_falls_back_to_size | |
+| QUEUE-014 | unattended copy lists failures and retries them | P0 | EXISTS: unattended_copy_lists_failures_and_retries_them | conflict, missing source and nested conflict collected (path + error kind); others copied; status completed with `failed` = 3; activity "3 items failed"; `retry_failed` with overwrite copies them to the same targets |
+| QUEUE-015 | unattended move keeps failed sources; default still stops | P0 | EXISTS: unattended_move_keeps_failed_sources | |
+| QUEUE-016 | options and `copyItems` JSON; old OperationInfo JSON loads | P1 | EXISTS: options_and_copy_items_json | |
+| QUEUE-017 | corrupt `queue.json` starts empty | P1 | EXISTS: corrupt_store_starts_empty | |
+
 ### 8.4 Activity, places, settings — `ACT`, `PLC`, `SET`
 
 | ID | Title | Layer | P | Status | Assert |
@@ -511,6 +534,9 @@ All in `crates/dualpal-core/tests/ops.rs` / `transfers.rs` (local + FaultyFs) un
 | SET-003 | corrupt settings.json → defaults | L2 | P1 | NEW | |
 | SET-004 | unknown fields ignored (forward compatible) | L2 | P2 | NEW | |
 | SET-006 | update check switch and skipped release round-trip; older files load with both empty | L2 | P1 | NEW | |
+| SET-007 | Settings screen choices (theme, text size, density, hidden files, columns, pane start, key bindings) round-trip in camelCase | L2 | P1 | NEW | |
+| SET-008 | a file from before the Settings screen loads with today's behaviour; an unknown choice from a newer version reads as the default | L2 | P1 | NEW | |
+| SET-009 | `update` changes only the given fields; a wrongly shaped change is refused and changes nothing | L2 | P1 | NEW | |
 
 ### 8.5 Connections, secrets, sign-in — `CON`
 
@@ -647,6 +673,64 @@ All in `crates/dualpal-core/tests/ops.rs` / `transfers.rs` (local + FaultyFs) un
 | DIFF-005 | detect finds a fake tool on PATH | P1 | NEW | put `meld` (shell script) in a temp dir on PATH → detected |
 | DIFF-006 | compare_files downloads remote files first | P1 | NEW (L4) | PREP-04 log lists two local paths whose contents equal the remote files |
 
+Built-in file compare (`dualpal_core::diff`), in `crates/dualpal-core/tests/diff.rs`.
+
+| ID | Title | P | Status | Assert |
+|---|---|---|---|---|
+| DIFF-010 | identical files | P0 | NEW | no hunks, `identical`; split/join keeps LF, CRLF and a last line without a line feed |
+| DIFF-011 | insert, delete, change | P0 | NEW | hunk line numbers on both sides; neighbouring delete + insert is one hunk |
+| DIFF-012 | ignore whitespace / ignore case | P0 | NEW | differences disappear with the option; changing options recomputes |
+| DIFF-013 | CRLF vs LF | P0 | NEW | differ unless line endings are ignored (also a missing final line feed); endings per side |
+| DIFF-014 | empty files | P1 | NEW | empty vs empty identical; empty vs text is all added / removed |
+| DIFF-015 | binary files | P0 | NEW | byte comparison, identical and not, on a backend without seeking; no session kept |
+| DIFF-016 | size limit | P0 | NEW | over 20 MB or 500 000 lines → `tooLarge` with the limits |
+| DIFF-017 | intra-line marks | P0 | NEW | whole words, UTF-16 offsets (emoji), insert-only, options; marks per changed line pair |
+| DIFF-018 | copy a change left / right | P0 | NEW | lines replaced, side dirty, stale revision refused; deleting lines; copied lines take the file's line ending when endings are ignored |
+| DIFF-019 | sessions: apply and save through the file system | P0 | NEW | local + server (MemFs) sides; save writes each side, no temp file left; a file changed since it was read is not overwritten; closed session |
+| DIFF-020 | encodings per side | P0 | NEW | UTF-16 BOM saved back as UTF-16; Windows-1252 side refuses characters it lacks; another encoding per side; refused while dirty |
+| DIFF-021 | lossy decoding is not saved | P1 | NEW | UTF-8 forced on invalid bytes → not saveable; detection falls back to Windows-1252 |
+| DIFF-022 | same-size edit within the clock's resolution | P0 | NEW | an edit that keeps size and modification time is still caught by comparing bytes; file not overwritten |
+| DIFF-023 | symbolic link side is not saved | P1 | NEW | save refused; the link stays a link and its target is unchanged |
+
+### 8.11.1 File viewer — `VIEW`
+
+Core of the F3 viewer (`dualpal_core::vfs::range`, `dualpal_core::viewer`), in `crates/dualpal-core/tests/viewer.rs`. The non-seeking backend is `FaultyFs::set_seekable(false)` over `MemFs`.
+
+| ID | Title | P | Status | Assert |
+|---|---|---|---|---|
+| VIEW-001 | `RangeReader` on the local disk | P0 | NEW | ranges inside, across a page boundary, cut at the end, past the end, 0 bytes, empty file; a second read of the same range opens nothing |
+| VIEW-002 | `RangeReader` without seeking | P0 | NEW | reading forwards and skipping ahead use one stream; skipped pages are cached; every byte is read once |
+| VIEW-003 | `RangeReader` faults and eviction | P1 | NEW | a failed open is reported and the next read works; never more than the page limit cached |
+| VIEW-004 | encoding detection | P0 | NEW | UTF-8/UTF-16 BOMs, UTF-16 without BOM, UTF-8 cut at the sample end, Windows-1252 fallback, binary |
+| VIEW-005 | decode / encode | P0 | NEW | round trip in each encoding; € in Windows-1252; unmappable characters → None; serde labels are TextDecoder names |
+| VIEW-006 | streamed search across chunk boundaries | P0 | NEW | needle at every offset around 16-byte chunks; forward/backward, seekable or not, ignore case; stepping next/previous |
+| VIEW-007 | search cancel and progress | P1 | NEW | progress reaches the end; cancelled → `Cancelled` |
+| VIEW-008 | line counts | P1 | NEW | UTF-8 and UTF-16 with chunks that cut code units; cancel |
+| VIEW-009 | `Sessions` | P0 | NEW | open detects BOM; read; limit closes the oldest; closed/unknown → invalid; folder and missing file are errors |
+| VIEW-010 | 1 GiB local file | P0 | NEW | open + read at the end and the middle under 2 s; backward search from the end finds the marker |
+| VIEW-011 | UTF-16 text search | P0 | NEW | ignore case folds whole code units ("Ł" is not "š"); matches start on code units only, forwards/backwards, seekable or not; raw byte search matches anywhere |
+| VIEW-012 | cancel while waiting for the reader | P1 | NEW | a search and a line count waiting behind a slow page read stop at once when cancelled |
+
+### 8.11.2 Search — `SEARCH`
+
+Core tests in `crates/dualpal-core/src/search.rs` (unit) and `crates/dualpal-core/tests/search.rs` (MemFs and FaultyFs stand in for a server).
+
+| ID | Title | P | Status | Assert |
+|---|---|---|---|---|
+| SEARCH-001 | text match found wherever the chunks are cut | P0 | NEW | chunk sizes 1…39: line 51 found, snippet is the line |
+| SEARCH-002 | regex matches one line at a time; a last line without `\n` counts; `\r` is not part of a line | P1 | NEW | |
+| SEARCH-003 | NUL in the first 8 KB = binary, also after a matching line; later NULs do not count; include_binary searches it | P0 | NEW | |
+| SEARCH-004 | a line longer than 1 MB is searched in pieces with overlap; snippet is cut around the match | P1 | NEW | |
+| SEARCH-005 | name masks (`*.rs;*.toml`, `?`, plain substring, regex specials literal), name regex, bad regex is `invalid` | P0 | NEW | |
+| SEARCH-006 | content search on a "server" across the 64 KB chunk boundary, case sensitivity | P0 | NEW | MemFs |
+| SEARCH-007 | binary files skipped and counted unless included | P0 | NEW | |
+| SEARCH-008 | regex in names and in text; invalid text regex → `invalid` | P1 | NEW | |
+| SEARCH-009 | size, date, kind and hidden filters; kind alone finds nothing | P0 | NEW | |
+| SEARCH-010 | server files over the content limit are not opened | P0 | NEW | FaultyFs read count |
+| SEARCH-011 | a file that cannot be read is counted, the search goes on | P1 | NEW | FaultyFs fail_next(OpenRead) |
+| SEARCH-012 | cancelling while files are read stops at once; progress counts files | P0 | NEW | FaultyFs latency |
+| SEARCH-013 | local content search streams a file bigger than one chunk, with no size limit | P1 | NEW | |
+
 ### 8.12 Tauri command layer — `CMD` (L4)
 
 New folder `src-tauri/tests/` with `common/mod.rs` that builds the app:
@@ -710,6 +794,16 @@ pub fn call<T: serde::de::DeserializeOwned>(app: &App, cmd: &str, args: serde_js
 | CMD-039 | `latest_release` reads GitHub's latest release (tag, page, date) from `DUALPAL_RELEASES_URL` and sends a User-Agent | P1 | |
 | CMD-040 | `apply_upgrade` needs a finished `download_upgrade`; `download_upgrade` refuses a version that is no longer the newest release | P1 | |
 | CMD-042 | `open_archive` registers a zip that `list_dir`/`read_text` read and `write_text` refuses; `close_archive` unregisters it; a fake archive is `invalid` | P1 | |
+| CMD-080 | `pause_operation`, `resume_operation`, `set_queue_paused`, `queue_paused`, `set_operation_limit` | P1 | a limited copy pauses, stays unfinished while the queue is paused, completes after |
+| CMD-081 | `set_bandwidth_limit` keeps the limit in settings (`bandwidthLimit`, null for 0) | P1 | |
+| CMD-082 | a copy saved in `queue.json` comes back paused and restored at start, runs on `resume_operation` | P1 | |
+| CMD-083 | `failed_items`, `save_failure_report` (new file only), `retry_failed` | P1 | |
+| CMD-043 | `update_settings(patch)` merges the given fields, returns all settings; a wrong type is `invalid` | P1 | |
+| CMD-050 | `viewer_open`, `viewer_read`, `viewer_close` | P0 | encoding and BOM detected; raw bytes for a range, empty past the end; closed session → `invalid`; missing file → `notFound` |
+| CMD-051 | `viewer_search`, `viewer_count_lines`, `viewer_cancel` | P0 | forward / backward / ignore case, null when none; line feeds before an offset; UTF-16 `encoding` folds whole code units |
+| CMD-060 | `diff_open`, `diff_lines`, `diff_set_options`, `diff_set_encoding`, `diff_cancel`, `diff_close` | P0 | text outcome with hunks and sides; lines with marks; options and encoding recompute; binary outcome; closed → `invalid` |
+| CMD-061 | `diff_apply`, `diff_save` | P0 | change copied, side dirty, stale revision `invalid`; save writes the file |
+| CMD-070 | `find_files(location, query, criteria, request)` returns hits with `snippet {line,text}` and `filesRead`/`binary` counts; bad regex → `invalid` | P0 | |
 
 ### 8.13 UI unit and component tests — `UI-UNIT`, `UI-CMP` (L5)
 
@@ -735,14 +829,48 @@ Setup: `vitest.config.ts` at repo root reusing `vite.config.ts`, `environment: "
 | UI-UNIT-019 | archive names recognised (`isArchiveName`, `archiveStem`) | P1 | |
 | UI-UNIT-020 | `PaneState` enters an archive on activate, leaves it from the top onto the archive, closes it once no pane shows it (a pane still loading it counts, e.g. Swap Panes), nested archives return to the outer one, damaged archive → error | P0 | |
 | UI-UNIT-016 | `about.ts` constants (email, donate address) | P1 | address equals README address `0xF8352b493e7750C03bde4bdA94A203B010933735` |
+| UI-UNIT-060 | `OperationsPanel` Pause / Resume / Discard per status | P1 | only copies and moves pause; restored ops say so and offer Discard |
+| UI-UNIT-061 | `OperationsPanel` Pause all / Resume all | P1 | queued ops show Paused while the queue is paused |
+| UI-UNIT-062 | `OperationsPanel` global limit in KB/s or MB/s | P1 | empty = off (0); a saved limit shows in the right unit |
+| UI-UNIT-063 | `OperationsPanel` Verify copies / Don't stop on errors defaults | P1 | |
+| UI-UNIT-064 | `OperationsPanel` "Done with N errors": list, copy, save, retry | P1 | clipboard text is `path: reason` lines |
+| UI-UNIT-065 | `OperationsPanel` "Waiting for <server>" uses the server's name | P1 | |
+| UI-UNIT-066 | `OperationsPanel` per-operation Limit… and limit/check details | P1 | |
+| UI-UNIT-067 | `transfers.ts` `failureText`, `formatRate` | P1 | |
+| UI-UNIT-021 | `keymap` default bindings equal the README shortcuts (Windows/Linux and Mac, Ctrl in place of ⌘) and display as before | P0 | |
+| UI-UNIT-022 | `keymap` records a press as a combination (letters follow the layout, e.g. AZERTY; key position when Alt makes a symbol); reserved keys refused; field-safe keys | P1 | |
+| UI-UNIT-023 | `keymap` conflicts (Shift + punctuation is the same press as the bare key) and replacing a key moves it from the other command | P1 | |
+| UI-UNIT-024 | `keymap` reset one / all, taking a default key back from the command that has it; defaults stored as nothing | P1 | |
+| UI-UNIT-025 | `SettingsDialog` appearance applies to the document at once and saves through `update_settings` | P1 | |
+| UI-UNIT-026 | `SettingsDialog` panes and apps fields save; Esc closes | P1 | |
+| UI-UNIT-027 | `SettingsDialog` keyboard: record, conflict → Replace, reserved key note, Reset (asks when another command has the default key), Reset All | P1 | |
+| UI-UNIT-028 | the update check, About switch, Skip, Editor… and Compare App flows write only their fields (`update_settings`), so a Settings change made meanwhile is kept | P1 | |
+| UI-UNIT-029 | `SettingsDialog` keeps Tab inside the window and gives the focus back when it closes | P1 | |
 | UI-UNIT-017 | `PaneState` back/forward history | P1 | push on each folder change; new navigation clears forward; cap 100; cursor restored; missing folder and disconnected server skipped with notice |
+| UI-UNIT-030 | viewer `encoding.ts` | P0 | decode/encode each encoding, € in Windows-1252, unmappable → null, hex search terms |
+| UI-UNIT-031 | viewer `layout.ts` | P0 | lines, CR, empty lines; long lines cut without splitting UTF-8 and numbered once; UTF-16 after a BOM; no surrogate pair split by a cut or a wrap; wrapped row → byte; wrap; up and down agree on a 1 GB source and read only near the place |
+| UI-UNIT-032 | viewer `PagedSource` | P0 | joins pages, reads each once, shares a fetch on its way, evicts, retries a failed page |
+| UI-UNIT-034 | `TextView` | P0 | 1 GB source: PageDown/arrows/wheel/End/Home read only around the screen; line numbers counted after End; scroll to offset + highlight; wrap and line-number toggles; encoding switch; moves during a read add up; a slow jump replaced by a later move is dropped; top byte inside a wrapped line; scroll bar at the bottom at the end, whole-byte jumps; read error + retry |
+| UI-UNIT-035 | `HexView` | P1 | offset / 16 bytes / ASCII columns; End/Home; highlight and scroll to offset; read error + retry |
+| UI-UNIT-036 | `Viewer` | P0 | opens through `viewer_open`; 1/2/3 and buttons switch modes; images show as images; binary opens in hex; reads only the pages on screen; find beyond the loaded pages with next/previous (Enter, F3, Shift F3); hex search; Esc closes find, then the viewer; F3 closes; open error; text encoding passed to search (none for hex); a changed term drops the search on its way; closing cancels the line count and a late progress listener; focus moves into the media view |
+| UI-UNIT-037 | viewer api argument names | P0 | every `viewer_*` call's exact argument object |
+| UI-UNIT-040 | compare view `rows.ts` | P0 | side-by-side rows with fillers, inline rows, hunk rows, a million lines without a row each |
+| UI-UNIT-041 | `DiffView` | P0 | opens through `diff_open`; tints and marked words; inline mode; Alt ↓/↑ and F7/Shift F7; copy a change both ways and save; unsaved prompt (Cancel, Save, Don't Save); no close while a copy runs; reports unsaved work and saves; options recompute; binary message and external app; open error |
+| UI-UNIT-042 | compare view api argument names | P0 | every `diff_*` call's exact argument object |
+| UI-UNIT-050 | Find form helpers: `parseSize`, date presets, `toCriteria`, `hasCriteria` | P1 | |
+| UI-UNIT-051 | `api.findFiles` passes `criteria`; mock returns snippets | P0 | |
+| UI-UNIT-052 | `PaneState` search results: relative names, real locations, later matches join, up/Back/opening a folder leave, refresh drops deleted, Show in Folder | P0 | |
+| UI-UNIT-053 | `FindDialog` text + options → criteria; snippet and files-read status | P0 | |
+| UI-UNIT-054 | `FindDialog` bad size / bad regex shown instead of results | P1 | |
+| UI-UNIT-055 | `FindDialog` Show in pane / Ctrl/⌘ Enter; search keeps running after the dialog closes; server size note | P0 | |
+| UI-UNIT-056 | `Pane` results bar (progress, Stop, close) and relative-path rows | P1 | |
 | UI-CMP-001 | `Dialog` focus trap, Esc cancels, Enter confirms | P0 | |
 | UI-CMP-002 | `ContextMenu` keyboard navigation, closes on outside click | P1 | |
 | UI-CMP-003 | `CommandPalette` fuzzy filter, arrow keys, Enter runs, lists servers/favorites/syncs | P0 | |
 | UI-CMP-004 | `ConnectionDialog` fields per protocol (SFTP auth methods, FTP security, WebDAV URL, S3 endpoint/region/path-style); validation errors; secret field type=password; save calls `save_connection` with correct Endpoint shape | P0 | |
 | UI-CMP-005 | `ConnectionDialog` ssh-config host picker fills fields | P1 | |
 | UI-CMP-006 | `MultiRename` live preview, issues highlighted, apply disabled with issues, preset save/load | P0 | |
-| UI-CMP-007 | `CompareView` renders states, per-row action change, deletions require confirmation, double-click changed file → `compare_files` | P0 | |
+| UI-CMP-007 | `CompareView` renders states, per-row action change, deletions require confirmation, double-click changed file → `compare_files`, plans again (overrides dropped) after a save in the compare view | P0 | |
 | UI-CMP-008 | `OperationsPanel` statuses, progress bar %, cancel, clear, activity tab | P0 | |
 | UI-CMP-009 | `Inspector` preview by type, quick edit dirty state + Ctrl/⌘ S save, binary/truncated warning | P1 | |
 | UI-CMP-010 | `Sidebar` sections, collapse server favorites, connected dot, remove asks | P1 | |
@@ -786,11 +914,16 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-KEY-024 | Ctrl/⌘ Shift . | hidden files shown |
 | UI-KEY-025 | Ctrl/⌘ Shift P | palette opens and focuses input |
 | UI-KEY-026 | Ctrl/⌘ Shift Y | compare view with `sync_plan(left,right)` |
-| UI-KEY-027 | Ctrl/⌘ Shift D | `compare_files` with the two cursor files |
+| UI-KEY-027 | Ctrl/⌘ Shift D | compare view (`diff_open`) with the two cursor files; *Open in external app…* → `compare_files` |
 | UI-KEY-028 | Ctrl/⌘ Shift L | linked browsing toggles; entering folder in one pane enters same name in other |
 | UI-KEY-029 | shortcuts ignored while typing in an input/editor | F5 inside rename prompt does not copy |
 | UI-KEY-030 | shortcuts disabled while auto-sync locks panes (`frozen`) | F5/F6/F8 make no calls |
+| UI-KEY-037 | Ctrl/⌘ , | Settings opens, also from the filter field |
 | UI-KEY-036 | Alt ← / Alt →, ⌘[ / ⌘] (macOS) | back / forward in the active pane; the folder left gets the cursor back; `historyKey` maps keys only on macOS for ⌘ |
+| UI-KEY-040 | F3 | viewer opens on the cursor file (`viewer_open`), Esc and F3 close it (`viewer_close`); nothing on a folder |
+| UI-KEY-045 | Alt ↓ / Alt ↑, F7 / Shift F7, Alt → / Alt ← in file compare | next / previous change; copy the current change right / left (`diff_apply`); unsaved prompt saves both sides |
+| UI-KEY-041 | 1 / 2 / 3, Ctrl/⌘ F, F3 / Shift F3 in the viewer | text/hex switch (3 needs media); find focuses the field; Enter/F3 next, Shift F3 previous (`viewer_search` backward); Esc closes find, then the viewer |
+| UI-KEY-050 | Ctrl/⌘ Enter (in Find) | matches shown in the pane with relative paths; Backspace returns |
 
 **Mouse**
 
@@ -844,9 +977,20 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-E2E-028 | narrow window (800×480 min size): names readable, toolbar wraps, no horizontal scroll in panes | P1 | |
 | UI-E2E-029 | Windows path scenario: `C:\Users\…` breadcrumbs and parent navigation | P1 | scenario "windows-paths" |
 | UI-E2E-030 | 5 000 entries render and scroll; cursor End reaches last | P1 | |
+| UI-E2E-040 | *View* in the item menu and the command palette opens the viewer | P1 | |
+| UI-E2E-041 | the viewer has no serious axe violations in text and hex view | P1 | |
+| UI-E2E-050 | double-click a changed file in Compare & Sync opens the compare view; Esc closes only it | P1 | |
+| UI-E2E-051 | palette "Compare Files" opens the compare view; "Use External Compare App" makes Ctrl/⌘ Shift D call `compare_files` | P1 | |
 | UI-E2E-031 | unsaved state survives nothing unexpected: reload restores favorites/servers from backend, not localStorage | P2 | |
 | UI-E2E-032 | Enter on a zip opens it in the pane (`open_archive`), crumbs start at the folder holding it, Backspace at its top returns with the cursor on the archive and calls `close_archive` | P1 | |
 | UI-E2E-033 | F5 in an archive copies out to the other pane; context menu "Extract Here" / "Extract to …" copy the archive's top; F7 inside an archive says read-only | P1 | |
+| UI-E2E-080 | panel defaults (Verify, Don't stop on errors) saved and sent with F5's `enqueue_operation` options | P1 | |
+| UI-E2E-081 | bandwidth limit → `set_bandwidth_limit`; Pause all → `set_queue_paused` | P1 | |
+| UI-E2E-082 | a restored copy offers Resume (`resume_operation`) and Discard (`cancel_operation`) | P1 | |
+| UI-E2E-034 | a command rebound in Settings runs from its new key, the old key does nothing, the palette shows the new key | P1 | |
+| UI-E2E-035 | Settings appearance and pane choices apply at once and are read at start | P1 | |
+| UI-E2E-036 | a pane set to a folder in Settings opens there at start; one left on "Where it was last time" goes back to the last session (home when there is none) | P1 | |
+| UI-E2E-070 | text search → Show in pane → F5 copies from the real path; copying into the results pane is refused; Back returns | P0 | |
 
 ### 8.15 Full-stack desktop E2E — `DESK` (L7)
 
@@ -1154,6 +1298,7 @@ cargo insta review
 | Feature (README) | Test IDs |
 |---|---|
 | Two-pane browsing, tabs, views, sort, hidden | UI-UNIT-009…012, UI-KEY-001/002/018…021/024, UI-MOUSE-009/010, UI-E2E-001, DESK-001 |
+| Find (name, text, filters, results in a pane) | SEARCH-*, CMD-037/070, UI-UNIT-050…056, UI-KEY-031/050, UI-E2E-070 |
 | Folder disappears → nearest parent | UI-UNIT-013, UI-E2E-006, DESK-014 |
 | Selection and patterns | UI-UNIT-006/011, UI-KEY-005…007/017, UI-MOUSE-001, UI-E2E-021 |
 | Copy / move / conflicts / progress / cancel | OPS-COPY-*, OPS-MOVE-*, OPS-Q-*, CMD-006/007, UI-KEY-012/013, UI-E2E-002…005, DESK-002/003/005 |
@@ -1165,11 +1310,12 @@ cargo insta review
 | FTP/FTPS, WebDAV, S3 | VFS-CON-* ×backend, CON-017…024, UI-E2E-011/012, DESK-008 |
 | Secrets in keychain only | CON-001/003/008, CMD-014, SEC-002, DESK-016 |
 | Temp names, parallel, resume | OPS-COPY-014…017/020, DESK-017, REL-002 |
+| Pause/resume, restart, bandwidth limit, verify, don't stop on errors | QUEUE-001…017, CMD-080…083, UI-UNIT-060…067, UI-E2E-080…082 |
 | Remote edit | EDIT-*, CMD-021/022, UI-E2E-014, DESK-012/020 |
 | Compare & Sync | CMP-*, SYNC-*, CMD-025…029, UI-CMP-007, UI-E2E-015…017, DESK-009 |
 | Auto-sync | LIVE-*, CMD-033, UI-E2E-018/019, UI-KEY-030, DESK-010/011 |
 | Linked browsing | UI-UNIT-014, UI-KEY-028 |
-| Compare Files | DIFF-*, CMD-032, UI-KEY-027, DESK-013 |
+| Compare Files | DIFF-*, CMD-032, CMD-060/061, UI-UNIT-040…042, UI-KEY-027, UI-KEY-045, UI-E2E-050/051, DESK-013 |
 | Multi Rename | REN-*, OPS-BREN-001, CMD-030/031, UI-CMP-006, UI-E2E-020 |
 | Command palette | UI-CMP-003, UI-KEY-025, UI-E2E-024 |
 | Activity & insights | ACT-*, OPS-Q-005, CMD-008, UI-CMP-012, UI-E2E-026 |

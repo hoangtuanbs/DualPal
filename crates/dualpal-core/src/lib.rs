@@ -18,6 +18,7 @@
 //! * [`releases`] — the newest published release, for the upgrade notice.
 //! * [`upgrade`] — pick, download and verify the installer for an upgrade.
 //! * [`import`] — read saved servers from WinSCP, FileZilla and Cyberduck exports.
+//! * [`viewer`] — the file viewer: byte ranges, encodings and streamed search.
 //! * [`session`] — the last session's tabs, folders and layout.
 //!
 //! Nothing in this crate depends on Tauri, so it can be tested on any OS and
@@ -27,6 +28,7 @@ pub mod activity;
 pub mod checksum;
 pub mod compare;
 pub mod connections;
+pub mod diff;
 pub mod difftools;
 pub mod error;
 pub mod folder_size;
@@ -41,16 +43,19 @@ pub mod rename;
 pub mod search;
 pub mod session;
 pub mod settings;
+pub mod store_file;
 pub mod sync;
 pub mod terminal;
 pub mod upgrade;
 pub mod vault;
 pub mod vfs;
+pub mod viewer;
 
 pub use activity::{ActivityLog, ActivityRecord};
 pub use error::{Error, Result};
 pub use ops::{
-    ConflictPolicy, Operation, OperationInfo, OperationQueue, OperationStatus, Progress,
+    ConflictPolicy, FailedItem, ItemPair, Operation, OperationInfo, OperationQueue,
+    OperationStatus, Progress, TransferOptions,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use vfs::{Entry, EntryKind, FileSystem, Location, Registry};

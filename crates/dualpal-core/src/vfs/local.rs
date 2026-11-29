@@ -306,8 +306,16 @@ impl FileSystem for LocalFs {
         Ok(Box::new(f))
     }
 
+    fn seekable_reads(&self) -> bool {
+        true
+    }
+
     fn resumable_writes(&self) -> bool {
         true
+    }
+
+    fn copies_modes(&self) -> bool {
+        cfg!(unix)
     }
 
     async fn open_write_at(&self, path: &str, offset: u64) -> Result<Writer> {

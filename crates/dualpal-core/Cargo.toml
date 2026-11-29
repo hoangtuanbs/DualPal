@@ -35,6 +35,8 @@ sha1.workspace = true
 xxhash-rust.workspace = true
 reqwest.workspace = true
 bytes.workspace = true
+memchr.workspace = true
+similar.workspace = true
 argon2.workspace = true
 aes-gcm.workspace = true
 base64.workspace = true
@@ -53,6 +55,7 @@ unrar_sys.workspace = true
 # Writers for the archive tests.
 sevenz-rust2 = { workspace = true, features = ["compress"] }
 lzma-rust2 = { workspace = true, features = ["encoder"] }
+tokio = { workspace = true, features = ["test-util"] }
 opendal.workspace = true
 tokio-util.workspace = true
 tempfile.workspace = true

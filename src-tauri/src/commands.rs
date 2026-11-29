@@ -1,9 +1,11 @@
 use dualpal_core::checksum::{Algorithm, ChecksumEntry, ChecksumProgress, VerifyReport};
 use dualpal_core::folder_size::FolderSize;
+use dualpal_core::ops::FailedItem;
 use dualpal_core::places::Favorite;
-use dualpal_core::search::{SearchOptions, SearchResult};
+use dualpal_core::search::{SearchCriteria, SearchHit, SearchOptions, SearchResult};
 use dualpal_core::{
-    ActivityRecord, CancellationToken, Entry, Error, Location, Operation, OperationInfo,
+    ActivityRecord, CancellationToken, ConflictPolicy, Entry, Error, Location, Operation,
+    OperationInfo, TransferOptions,
 };
 use serde::Serialize;
 use tauri::State;
@@ -71,8 +73,85 @@ pub fn parent_location(
 pub async fn enqueue_operation(
     state: State<'_, AppState>,
     operation: Operation,
+    options: Option<TransferOptions>,
 ) -> CmdResult<Uuid> {
-    Ok(state.queue.enqueue(operation))
+    Ok(state
+        .queue
+        .enqueue_with(operation, options.unwrap_or_default()))
+}
+
+/// Pause an operation after the chunk it is writing.
+#[tauri::command]
+pub fn pause_operation(state: State<'_, AppState>, id: Uuid) -> bool {
+    state.queue.pause(id)
+}
+
+/// Resume a paused operation, or start one kept from the last run. Async so
+/// that it runs on the Tokio runtime.
+#[tauri::command]
+pub async fn resume_operation(state: State<'_, AppState>, id: Uuid) -> CmdResult<bool> {
+    Ok(state.queue.resume(id))
+}
+
+#[tauri::command]
+pub fn set_queue_paused(state: State<'_, AppState>, paused: bool) {
+    state.queue.set_queue_paused(paused)
+}
+
+#[tauri::command]
+pub fn queue_paused(state: State<'_, AppState>) -> bool {
+    state.queue.queue_paused()
+}
+
+/// Set the global bandwidth limit (bytes per second, 0 for none) and keep it
+/// in the settings.
+#[tauri::command]
+pub fn set_bandwidth_limit(state: State<'_, AppState>, bytes_per_sec: u64) -> CmdResult<()> {
+    let mut s = state.settings.get();
+    s.bandwidth_limit = (bytes_per_sec > 0).then_some(bytes_per_sec);
+    state.settings.set(s)?;
+    state.queue.set_bandwidth_limit(bytes_per_sec);
+    Ok(())
+}
+
+/// Give one operation its own limit (0 for none), or `null` for the global one.
+#[tauri::command]
+pub fn set_operation_limit(
+    state: State<'_, AppState>,
+    id: Uuid,
+    bytes_per_sec: Option<u64>,
+) -> bool {
+    state.queue.set_operation_limit(id, bytes_per_sec)
+}
+
+#[tauri::command]
+pub fn failed_items(state: State<'_, AppState>, id: Uuid) -> Vec<FailedItem> {
+    state.queue.failed_items(id)
+}
+
+/// Copy or move the failed items of `id` again as a new operation.
+#[tauri::command]
+pub async fn retry_failed(
+    state: State<'_, AppState>,
+    id: Uuid,
+    conflict: Option<ConflictPolicy>,
+) -> CmdResult<Uuid> {
+    state
+        .queue
+        .retry_failed(id, conflict)
+        .ok_or_else(|| Error::Invalid("nothing to retry".into()))
+}
+
+/// Save the list of failed items of `id` as a new text file at `location`.
+#[tauri::command]
+pub async fn save_failure_report(
+    state: State<'_, AppState>,
+    id: Uuid,
+    location: Location,
+) -> CmdResult<()> {
+    let text = dualpal_core::ops::failure_report(&state.queue.failed_items(id));
+    let fs = state.registry.get(&location.fs)?;
+    dualpal_core::vfs::create_text(fs.as_ref(), &location.path, &text).await
 }
 
 #[tauri::command]
@@ -236,20 +315,31 @@ pub fn cancel_folder_size(state: State<'_, AppState>, request: u64) {
 #[serde(rename_all = "camelCase")]
 struct FindProgress {
     request: u64,
-    hits: Vec<Entry>,
+    hits: Vec<SearchHit>,
     folders: u64,
+    files: u64,
 }
 
-/// Find files and folders named like `query` below `location`. `request`
-/// names this search so that [`cancel_find_files`] can stop it. Matches are
-/// also sent as `find-files-progress` events while the search runs, so the
-/// first ones show before a large tree has been read.
+/// How long a search from the Find dialog may run. It runs in the
+/// background and can be stopped, so the limit only ends a forgotten one.
+const FIND_MAX_MILLIS: u64 = 30 * 60 * 1000;
+
+/// Most matches a search from the Find dialog collects.
+const FIND_MAX_RESULTS: usize = 10_000;
+
+/// Find files and folders below `location` whose names match `query`, and
+/// that meet `criteria` when given (text inside, size, date, kind, hidden;
+/// its own `name` is replaced by `query`). `request` names this search so
+/// that [`cancel_find_files`] can stop it. Matches are also sent as
+/// `find-files-progress` events while the search runs, so the first ones
+/// show before a large tree has been read.
 #[tauri::command]
 pub async fn find_files<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     location: Location,
     query: String,
+    criteria: Option<SearchCriteria>,
     request: u64,
 ) -> CmdResult<SearchResult> {
     use tauri::Emitter;
@@ -259,13 +349,22 @@ pub async fn find_files<R: tauri::Runtime>(
         .lock()
         .unwrap()
         .insert(request, cancel.clone());
-    // New matches go out at once; folder counts at most every 150 ms.
+    let criteria = SearchCriteria {
+        name: query,
+        ..criteria.unwrap_or_default()
+    };
+    let options = SearchOptions {
+        max_millis: FIND_MAX_MILLIS,
+        max_results: FIND_MAX_RESULTS,
+        ..SearchOptions::default()
+    };
+    // New matches go out at once; counts at most every 150 ms.
     let mut last = std::time::Instant::now();
-    let result = dualpal_core::search::find_by_name_with(
+    let result = dualpal_core::search::find(
         &state.registry,
         &location,
-        &query,
-        SearchOptions::default(),
+        &criteria,
+        options,
         &cancel,
         |p| {
             if p.hits.is_empty() && last.elapsed().as_millis() < 150 {
@@ -278,6 +377,7 @@ pub async fn find_files<R: tauri::Runtime>(
                     request,
                     hits: p.hits,
                     folders: p.folders,
+                    files: p.files,
                 },
             );
         },
@@ -287,7 +387,7 @@ pub async fn find_files<R: tauri::Runtime>(
     result
 }
 
-/// Stop the name search `request`. Does nothing if it has finished.
+/// Stop the search `request`. Does nothing if it has finished.
 #[tauri::command]
 pub fn cancel_find_files(state: State<'_, AppState>, request: u64) {
     if let Some(c) = state.find_cancel.lock().unwrap().remove(&request) {

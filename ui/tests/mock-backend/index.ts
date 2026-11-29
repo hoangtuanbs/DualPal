@@ -4,6 +4,7 @@
 // command + arguments that produced it.
 
 import { mockIPC } from "@tauri-apps/api/mocks";
+import { diffHandlers } from "./diff";
 import type {
   ActivityRecord,
   ConnectionView,
@@ -23,6 +24,8 @@ import type {
 /** A file or folder entry with optional text content. */
 export interface MemEntry extends Entry {
   content?: string;
+  /** Raw content, for files that are not UTF-8 text (wins over `content`). */
+  bytes?: Uint8Array;
 }
 
 /** One file system: path → entry. POSIX paths, case-sensitive. */
@@ -130,7 +133,7 @@ export const defaultScenario = (): Scenario => ({
   volumes: [
     { name: "System", location: { fs: "local", path: "/" }, totalBytes: 1_000_000_000, availableBytes: 500_000_000, removable: false, wsl: false },
   ],
-  settings: { editor: null, diffTool: null },
+  settings: { editor: null, diffTool: null, externalCompare: null },
   activity: [],
 });
 
@@ -189,6 +192,8 @@ class State {
   upgradeOutcome: "restart" | "exit" | "opened" = "restart";
   upgradeDownloaded: string | null = null;
   listeners = new Map<string, Set<(payload: any) => void>>();
+  /** Files open in the viewer, by session - 1. */
+  viewer: Uint8Array[] = [];
   constructor(scenario: Scenario) {
     this.scenario = scenario;
   }
@@ -233,6 +238,44 @@ const handlers: Record<string, Handler> = {
     if (!e) throw { kind: "notFound", message: `not found: ${loc.path}` };
     return { text: e.content ?? "", truncated: false, binary: false };
   },
+  viewer_open: (a, s) => {
+    const loc: Location = a.location;
+    const t = s.scenario.trees[loc.fs] ?? s.scenario.trees.local;
+    const e = t.get(loc.path);
+    if (!e || e.kind !== "file") throw { kind: "notFound", message: `not found: ${loc.path}` };
+    const bytes = e.bytes ?? new TextEncoder().encode(e.content ?? "");
+    s.viewer.push(bytes);
+    const [b0, b1, b2] = bytes;
+    const detected =
+      b0 === 0xef && b1 === 0xbb && b2 === 0xbf
+        ? { encoding: "utf-8", bom: 3, binary: false }
+        : b0 === 0xff && b1 === 0xfe
+          ? { encoding: "utf-16le", bom: 2, binary: false }
+          : b0 === 0xfe && b1 === 0xff
+            ? { encoding: "utf-16be", bom: 2, binary: false }
+            : { encoding: "utf-8", bom: 0, binary: bytes.subarray(0, 8192).includes(0) };
+    return { session: s.viewer.length, size: bytes.length, modifiedMs: e.modifiedMs, detected, seekable: true };
+  },
+  viewer_read: (a, s) => {
+    const bytes = s.viewer[a.session - 1];
+    if (!bytes) throw { kind: "invalid", message: `the viewer file ${a.session} is not open` };
+    return bytes.slice(a.offset, a.offset + a.length);
+  },
+  viewer_search: (a, s) => {
+    const bytes = s.viewer[a.session - 1] ?? new Uint8Array();
+    const fold = (b: number) => (a.ignoreCase && b >= 65 && b <= 90 ? b + 32 : b);
+    const n: number[] = a.needle.map(fold);
+    const at = (i: number) => n.every((b, j) => fold(bytes[i + j]) === b);
+    if (a.backward) {
+      for (let i = Math.min(a.from - 1, bytes.length - n.length); i >= 0; i--) if (at(i)) return i;
+    } else {
+      for (let i = a.from; i + n.length <= bytes.length; i++) if (at(i)) return i;
+    }
+    return null;
+  },
+  viewer_count_lines: (a, s) => (s.viewer[a.session - 1] ?? new Uint8Array()).subarray(0, a.upto).filter((b) => b === 10).length,
+  viewer_cancel: () => null,
+  viewer_close: () => null,
   write_text: (a, s) => {
     const loc: Location = a.location;
     const t = s.scenario.trees[loc.fs] ?? s.scenario.trees.local;
@@ -260,6 +303,10 @@ const handlers: Record<string, Handler> = {
   save_settings: (a, s) => {
     s.scenario.settings = a.settings;
     return null;
+  },
+  update_settings: (a, s) => {
+    s.scenario.settings = { ...s.scenario.settings, ...a.patch };
+    return s.scenario.settings;
   },
   session: (_a, s) => s.scenario.session ?? null,
   save_session: (a, s) => {
@@ -345,6 +392,18 @@ const handlers: Record<string, Handler> = {
     return id;
   },
   cancel_operation: () => false,
+  pause_operation: () => true,
+  resume_operation: () => true,
+  set_queue_paused: () => null,
+  queue_paused: () => false,
+  set_bandwidth_limit: (a, s) => {
+    s.scenario.settings = { ...s.scenario.settings, bandwidthLimit: a.bytesPerSec || null };
+    return null;
+  },
+  set_operation_limit: () => true,
+  failed_items: () => [],
+  retry_failed: () => crypto.randomUUID(),
+  save_failure_report: () => null,
   clear_finished_operations: () => null,
   clear_activity: () => null,
   open_url: () => null,
@@ -375,15 +434,36 @@ const handlers: Record<string, Handler> = {
     const here = t.get(loc.path);
     if (!here || here.kind !== "dir") throw { kind: "notFound", message: `not found: ${loc.path}` };
     const q = String(a.query).trim().toLowerCase();
+    // A small part of the core's criteria: text inside, kind, hidden, size.
+    const c = a.criteria ?? {};
+    const text = String(c.content ?? "");
+    const ic = c.ignoreCase !== false;
     const prefix = loc.path === "/" ? "/" : `${loc.path}/`;
-    const hits: Entry[] = [];
-    if (q) {
+    const hits: (Entry & { snippet?: { line: number; text: string } })[] = [];
+    let filesRead = 0;
+    if (q || text || c.minSize != null || c.maxSize != null) {
       // Shallowest first, like the core search.
       const depth = (p: string) => p.split("/").length;
       const sorted = [...t.entries()].filter(([p]) => p !== loc.path && p.startsWith(prefix)).sort((x, y) => depth(x[0]) - depth(y[0]));
-      for (const [, e] of sorted) if (e.name.toLowerCase().includes(q)) hits.push({ ...e });
+      for (const [, e] of sorted) {
+        if (q && !e.name.toLowerCase().includes(q)) continue;
+        if (c.includeHidden === false && e.hidden) continue;
+        if (c.kind === "files" && e.kind !== "file") continue;
+        if (c.kind === "folders" && e.kind !== "dir") continue;
+        if ((c.minSize != null || c.maxSize != null) && (e.kind !== "file" || e.size < (c.minSize ?? 0) || e.size > (c.maxSize ?? Infinity))) continue;
+        const { content, ...entry } = e;
+        if (!text) {
+          hits.push({ ...entry });
+          continue;
+        }
+        if (e.kind !== "file") continue;
+        filesRead++;
+        const lines = (content ?? "").split("\n");
+        const i = lines.findIndex((l) => (ic ? l.toLowerCase().includes(text.toLowerCase()) : l.includes(text)));
+        if (i >= 0) hits.push({ ...entry, snippet: { line: i + 1, text: lines[i].trim() } });
+      }
     }
-    return { hits, truncated: false, skipped: 0 };
+    return { hits, truncated: false, skipped: 0, filesRead, filesSkipped: 0, tooLarge: 0, binary: 0 };
   },
   cancel_find_files: () => null,
   run_sync: () => "op-1",
@@ -467,6 +547,7 @@ const handlers: Record<string, Handler> = {
   },
   stop_edit_session: () => false,
   upload_edit_session: () => null,
+  resolve_edit_conflict: () => null,
   preview_path: (a) => a.location.path,
   save_rename_preset: () => [],
   remove_rename_preset: () => [],
@@ -478,6 +559,7 @@ const handlers: Record<string, Handler> = {
 export function installMockBackend(scenario: Scenario = defaultScenario()): MockHandle {
   const recorder = new Recorder();
   const state = new State(structuredClone(scenario));
+  const diffs = diffHandlers((fs) => state.scenario.trees[fs] ?? state.scenario.trees.local);
 
   mockIPC((cmd, payload) => {
     const args = (payload ?? {}) as any;
@@ -489,6 +571,8 @@ export function installMockBackend(scenario: Scenario = defaultScenario()): Mock
     }
     const handler = handlers[cmd];
     if (handler) return handler(args, state);
+    const diff = (diffs as Record<string, (a: any) => unknown>)[cmd];
+    if (diff) return diff(args);
     // Unknown command → the real backend would reject it.
     throw { kind: "unsupported", message: `unsupported command ${cmd}` };
   });

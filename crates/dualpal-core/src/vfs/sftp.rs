@@ -750,6 +750,10 @@ impl FileSystem for SftpFs {
         Ok(Box::new(f))
     }
 
+    fn seekable_reads(&self) -> bool {
+        true
+    }
+
     fn resumable_writes(&self) -> bool {
         true
     }
@@ -770,6 +774,10 @@ impl FileSystem for SftpFs {
 
     fn parallel_transfers(&self) -> usize {
         4
+    }
+
+    fn copies_modes(&self) -> bool {
+        true
     }
 
     async fn open_write(&self, path: &str) -> Result<Writer> {
