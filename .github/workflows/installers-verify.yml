@@ -32,7 +32,7 @@ jobs:
             docker run --rm -v "$ws:/w" alpine:3.20 chown -R "$(id -u):$(id -g)" /w
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check the three versions agree
         run: bash scripts/release/check-version.sh
 
@@ -60,13 +60,13 @@ jobs:
             docker run --rm -v "$ws:/w" alpine:3.20 chown -R "$(id -u):$(id -g)" /w
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # The openSUSE image has no `find`, which the steps below and
       # linux.sh use.
       - name: Container tools
         run: command -v find >/dev/null || zypper --non-interactive install findutils
       - name: Download installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: DualPal-Linux
           path: installers
@@ -88,9 +88,9 @@ jobs:
         kind: [nsis, msi]
     runs-on: [self-hosted, Windows]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: DualPal-Windows
           path: installers
@@ -121,9 +121,9 @@ jobs:
     needs: version-consistency
     runs-on: avrea-macos-26-8-vcpu  # Avrea macOS runner
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: DualPal-macOS
           path: installers
