@@ -1,6 +1,6 @@
 Dual Pal third-party notices
 
-Dual Pal includes the 576 third-party components listed below, each
+Dual Pal includes the 577 third-party components listed below, each
 under its own license. Their source code is available from crates.io and
 npmjs.com under the names and versions shown.
 
@@ -3388,6 +3388,7 @@ Used by:
   tauri-plugin-opener 2.7.2 (Rust crate)
   tauri-plugin-process 2.4.0 (Rust crate)
   tauri-plugin-updater 2.14.1 (Rust crate)
+  tauri-plugin-window-state 2.5.0 (Rust crate)
   unrar_sys 0.5.8 (Rust crate)
   webview2-com 0.39.1 (Rust crate)
   webview2-com-macros 0.8.1 (Rust crate)
