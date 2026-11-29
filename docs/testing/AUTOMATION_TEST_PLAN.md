@@ -389,6 +389,7 @@ Each case runs in `unique_base(fs)`.
 | VFS-CON-028 | empty folders survive | P1 | NEW | S3 marker semantics: create empty dir, list parent shows it, remove_dir removes it |
 | VFS-CON-029 | display_name and id stable | P2 | NEW | |
 | VFS-CON-030 | errors serialise as `{kind, message}` | P0 | NEW | for each Error variant `serde_json::to_value` → snapshot (insta) |
+| VFS-CON-031 | `read_range` | P0 | NEW | bytes inside the file; cut at the end; empty at and past the end, for 0 bytes and for an empty file; a folder is an error |
 
 ### 8.2 Local backend and path helpers — `VFS-LOC`, `VFS-PATH`, `VFS-WSL`, `VFS-TXT`
 
@@ -498,6 +499,9 @@ All in `crates/dualpal-core/tests/ops.rs` / `transfers.rs` (local + FaultyFs) un
 | SET-003 | corrupt settings.json → defaults | L2 | P1 | NEW | |
 | SET-004 | unknown fields ignored (forward compatible) | L2 | P2 | NEW | |
 | SET-006 | update check switch and skipped release round-trip; older files load with both empty | L2 | P1 | NEW | |
+| SET-007 | Settings screen choices (theme, text size, density, hidden files, columns, pane start, key bindings) round-trip in camelCase | L2 | P1 | NEW | |
+| SET-008 | a file from before the Settings screen loads with today's behaviour; an unknown choice from a newer version reads as the default | L2 | P1 | NEW | |
+| SET-009 | `update` changes only the given fields; a wrongly shaped change is refused and changes nothing | L2 | P1 | NEW | |
 
 ### 8.5 Connections, secrets, sign-in — `CON`
 
@@ -634,7 +638,45 @@ All in `crates/dualpal-core/tests/ops.rs` / `transfers.rs` (local + FaultyFs) un
 | DIFF-005 | detect finds a fake tool on PATH | P1 | NEW | put `meld` (shell script) in a temp dir on PATH → detected |
 | DIFF-006 | compare_files downloads remote files first | P1 | NEW (L4) | PREP-04 log lists two local paths whose contents equal the remote files |
 
-### 8.11.1 Search — `SEARCH`
+Built-in file compare (`dualpal_core::diff`), in `crates/dualpal-core/tests/diff.rs`.
+
+| ID | Title | P | Status | Assert |
+|---|---|---|---|---|
+| DIFF-010 | identical files | P0 | NEW | no hunks, `identical`; split/join keeps LF, CRLF and a last line without a line feed |
+| DIFF-011 | insert, delete, change | P0 | NEW | hunk line numbers on both sides; neighbouring delete + insert is one hunk |
+| DIFF-012 | ignore whitespace / ignore case | P0 | NEW | differences disappear with the option; changing options recomputes |
+| DIFF-013 | CRLF vs LF | P0 | NEW | differ unless line endings are ignored (also a missing final line feed); endings per side |
+| DIFF-014 | empty files | P1 | NEW | empty vs empty identical; empty vs text is all added / removed |
+| DIFF-015 | binary files | P0 | NEW | byte comparison, identical and not, on a backend without seeking; no session kept |
+| DIFF-016 | size limit | P0 | NEW | over 20 MB or 500 000 lines → `tooLarge` with the limits |
+| DIFF-017 | intra-line marks | P0 | NEW | whole words, UTF-16 offsets (emoji), insert-only, options; marks per changed line pair |
+| DIFF-018 | copy a change left / right | P0 | NEW | lines replaced, side dirty, stale revision refused; deleting lines; copied lines take the file's line ending when endings are ignored |
+| DIFF-019 | sessions: apply and save through the file system | P0 | NEW | local + server (MemFs) sides; save writes each side, no temp file left; a file changed since it was read is not overwritten; closed session |
+| DIFF-020 | encodings per side | P0 | NEW | UTF-16 BOM saved back as UTF-16; Windows-1252 side refuses characters it lacks; another encoding per side; refused while dirty |
+| DIFF-021 | lossy decoding is not saved | P1 | NEW | UTF-8 forced on invalid bytes → not saveable; detection falls back to Windows-1252 |
+| DIFF-022 | same-size edit within the clock's resolution | P0 | NEW | an edit that keeps size and modification time is still caught by comparing bytes; file not overwritten |
+| DIFF-023 | symbolic link side is not saved | P1 | NEW | save refused; the link stays a link and its target is unchanged |
+
+### 8.11.1 File viewer — `VIEW`
+
+Core of the F3 viewer (`dualpal_core::vfs::range`, `dualpal_core::viewer`), in `crates/dualpal-core/tests/viewer.rs`. The non-seeking backend is `FaultyFs::set_seekable(false)` over `MemFs`.
+
+| ID | Title | P | Status | Assert |
+|---|---|---|---|---|
+| VIEW-001 | `RangeReader` on the local disk | P0 | NEW | ranges inside, across a page boundary, cut at the end, past the end, 0 bytes, empty file; a second read of the same range opens nothing |
+| VIEW-002 | `RangeReader` without seeking | P0 | NEW | reading forwards and skipping ahead use one stream; skipped pages are cached; every byte is read once |
+| VIEW-003 | `RangeReader` faults and eviction | P1 | NEW | a failed open is reported and the next read works; never more than the page limit cached |
+| VIEW-004 | encoding detection | P0 | NEW | UTF-8/UTF-16 BOMs, UTF-16 without BOM, UTF-8 cut at the sample end, Windows-1252 fallback, binary |
+| VIEW-005 | decode / encode | P0 | NEW | round trip in each encoding; € in Windows-1252; unmappable characters → None; serde labels are TextDecoder names |
+| VIEW-006 | streamed search across chunk boundaries | P0 | NEW | needle at every offset around 16-byte chunks; forward/backward, seekable or not, ignore case; stepping next/previous |
+| VIEW-007 | search cancel and progress | P1 | NEW | progress reaches the end; cancelled → `Cancelled` |
+| VIEW-008 | line counts | P1 | NEW | UTF-8 and UTF-16 with chunks that cut code units; cancel |
+| VIEW-009 | `Sessions` | P0 | NEW | open detects BOM; read; limit closes the oldest; closed/unknown → invalid; folder and missing file are errors |
+| VIEW-010 | 1 GiB local file | P0 | NEW | open + read at the end and the middle under 2 s; backward search from the end finds the marker |
+| VIEW-011 | UTF-16 text search | P0 | NEW | ignore case folds whole code units ("Ł" is not "š"); matches start on code units only, forwards/backwards, seekable or not; raw byte search matches anywhere |
+| VIEW-012 | cancel while waiting for the reader | P1 | NEW | a search and a line count waiting behind a slow page read stop at once when cancelled |
+
+### 8.11.2 Search — `SEARCH`
 
 Core tests in `crates/dualpal-core/src/search.rs` (unit) and `crates/dualpal-core/tests/search.rs` (MemFs and FaultyFs stand in for a server).
 
@@ -716,6 +758,11 @@ pub fn call<T: serde::de::DeserializeOwned>(app: &App, cmd: &str, args: serde_js
 | CMD-038 | `open_terminal` records a local folder to `DUALPAL_TERMINAL_LOG`; missing folders are `notFound`, server locations `unsupported` | P1 | |
 | CMD-039 | `latest_release` reads GitHub's latest release (tag, page, date) from `DUALPAL_RELEASES_URL` and sends a User-Agent | P1 | |
 | CMD-040 | `apply_upgrade` needs a finished `download_upgrade`; `download_upgrade` refuses a version that is no longer the newest release | P1 | |
+| CMD-043 | `update_settings(patch)` merges the given fields, returns all settings; a wrong type is `invalid` | P1 | |
+| CMD-050 | `viewer_open`, `viewer_read`, `viewer_close` | P0 | encoding and BOM detected; raw bytes for a range, empty past the end; closed session → `invalid`; missing file → `notFound` |
+| CMD-051 | `viewer_search`, `viewer_count_lines`, `viewer_cancel` | P0 | forward / backward / ignore case, null when none; line feeds before an offset; UTF-16 `encoding` folds whole code units |
+| CMD-060 | `diff_open`, `diff_lines`, `diff_set_options`, `diff_set_encoding`, `diff_cancel`, `diff_close` | P0 | text outcome with hunks and sides; lines with marks; options and encoding recompute; binary outcome; closed → `invalid` |
+| CMD-061 | `diff_apply`, `diff_save` | P0 | change copied, side dirty, stale revision `invalid`; save writes the file |
 | CMD-070 | `find_files(location, query, criteria, request)` returns hits with `snippet {line,text}` and `filesRead`/`binary` counts; bad regex → `invalid` | P0 | |
 
 ### 8.13 UI unit and component tests — `UI-UNIT`, `UI-CMP` (L5)
@@ -740,6 +787,26 @@ Setup: `vitest.config.ts` at repo root reusing `vite.config.ts`, `environment: "
 | UI-UNIT-014 | `PaneState.navigated` hook fires (linked browsing) | P1 | |
 | UI-UNIT-015 | `drag.svelte.ts` state transitions | P1 | start, over target, Shift toggles move, Esc cancels |
 | UI-UNIT-016 | `about.ts` constants (email, donate address) | P1 | address equals README address `0xF8352b493e7750C03bde4bdA94A203B010933735` |
+| UI-UNIT-021 | `keymap` default bindings equal the README shortcuts (Windows/Linux and Mac, Ctrl in place of ⌘) and display as before | P0 | |
+| UI-UNIT-022 | `keymap` records a press as a combination (letters follow the layout, e.g. AZERTY; key position when Alt makes a symbol); reserved keys refused; field-safe keys | P1 | |
+| UI-UNIT-023 | `keymap` conflicts (Shift + punctuation is the same press as the bare key) and replacing a key moves it from the other command | P1 | |
+| UI-UNIT-024 | `keymap` reset one / all, taking a default key back from the command that has it; defaults stored as nothing | P1 | |
+| UI-UNIT-025 | `SettingsDialog` appearance applies to the document at once and saves through `update_settings` | P1 | |
+| UI-UNIT-026 | `SettingsDialog` panes and apps fields save; Esc closes | P1 | |
+| UI-UNIT-027 | `SettingsDialog` keyboard: record, conflict → Replace, reserved key note, Reset (asks when another command has the default key), Reset All | P1 | |
+| UI-UNIT-028 | the update check, About switch, Skip, Editor… and Compare App flows write only their fields (`update_settings`), so a Settings change made meanwhile is kept | P1 | |
+| UI-UNIT-029 | `SettingsDialog` keeps Tab inside the window and gives the focus back when it closes | P1 | |
+| UI-UNIT-017 | `PaneState` back/forward history | P1 | push on each folder change; new navigation clears forward; cap 100; cursor restored; missing folder and disconnected server skipped with notice |
+| UI-UNIT-030 | viewer `encoding.ts` | P0 | decode/encode each encoding, € in Windows-1252, unmappable → null, hex search terms |
+| UI-UNIT-031 | viewer `layout.ts` | P0 | lines, CR, empty lines; long lines cut without splitting UTF-8 and numbered once; UTF-16 after a BOM; no surrogate pair split by a cut or a wrap; wrapped row → byte; wrap; up and down agree on a 1 GB source and read only near the place |
+| UI-UNIT-032 | viewer `PagedSource` | P0 | joins pages, reads each once, shares a fetch on its way, evicts, retries a failed page |
+| UI-UNIT-034 | `TextView` | P0 | 1 GB source: PageDown/arrows/wheel/End/Home read only around the screen; line numbers counted after End; scroll to offset + highlight; wrap and line-number toggles; encoding switch; moves during a read add up; a slow jump replaced by a later move is dropped; top byte inside a wrapped line; scroll bar at the bottom at the end, whole-byte jumps; read error + retry |
+| UI-UNIT-035 | `HexView` | P1 | offset / 16 bytes / ASCII columns; End/Home; highlight and scroll to offset; read error + retry |
+| UI-UNIT-036 | `Viewer` | P0 | opens through `viewer_open`; 1/2/3 and buttons switch modes; images show as images; binary opens in hex; reads only the pages on screen; find beyond the loaded pages with next/previous (Enter, F3, Shift F3); hex search; Esc closes find, then the viewer; F3 closes; open error; text encoding passed to search (none for hex); a changed term drops the search on its way; closing cancels the line count and a late progress listener; focus moves into the media view |
+| UI-UNIT-037 | viewer api argument names | P0 | every `viewer_*` call's exact argument object |
+| UI-UNIT-040 | compare view `rows.ts` | P0 | side-by-side rows with fillers, inline rows, hunk rows, a million lines without a row each |
+| UI-UNIT-041 | `DiffView` | P0 | opens through `diff_open`; tints and marked words; inline mode; Alt ↓/↑ and F7/Shift F7; copy a change both ways and save; unsaved prompt (Cancel, Save, Don't Save); no close while a copy runs; reports unsaved work and saves; options recompute; binary message and external app; open error |
+| UI-UNIT-042 | compare view api argument names | P0 | every `diff_*` call's exact argument object |
 | UI-UNIT-050 | Find form helpers: `parseSize`, date presets, `toCriteria`, `hasCriteria` | P1 | |
 | UI-UNIT-051 | `api.findFiles` passes `criteria`; mock returns snippets | P0 | |
 | UI-UNIT-052 | `PaneState` search results: relative names, real locations, later matches join, up/Back/opening a folder leave, refresh drops deleted, Show in Folder | P0 | |
@@ -753,7 +820,7 @@ Setup: `vitest.config.ts` at repo root reusing `vite.config.ts`, `environment: "
 | UI-CMP-004 | `ConnectionDialog` fields per protocol (SFTP auth methods, FTP security, WebDAV URL, S3 endpoint/region/path-style); validation errors; secret field type=password; save calls `save_connection` with correct Endpoint shape | P0 | |
 | UI-CMP-005 | `ConnectionDialog` ssh-config host picker fills fields | P1 | |
 | UI-CMP-006 | `MultiRename` live preview, issues highlighted, apply disabled with issues, preset save/load | P0 | |
-| UI-CMP-007 | `CompareView` renders states, per-row action change, deletions require confirmation, double-click changed file → `compare_files` | P0 | |
+| UI-CMP-007 | `CompareView` renders states, per-row action change, deletions require confirmation, double-click changed file → `compare_files`, plans again (overrides dropped) after a save in the compare view | P0 | |
 | UI-CMP-008 | `OperationsPanel` statuses, progress bar %, cancel, clear, activity tab | P0 | |
 | UI-CMP-009 | `Inspector` preview by type, quick edit dirty state + Ctrl/⌘ S save, binary/truncated warning | P1 | |
 | UI-CMP-010 | `Sidebar` sections, collapse server favorites, connected dot, remove asks | P1 | |
@@ -797,10 +864,15 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-KEY-024 | Ctrl/⌘ Shift . | hidden files shown |
 | UI-KEY-025 | Ctrl/⌘ Shift P | palette opens and focuses input |
 | UI-KEY-026 | Ctrl/⌘ Shift Y | compare view with `sync_plan(left,right)` |
-| UI-KEY-027 | Ctrl/⌘ Shift D | `compare_files` with the two cursor files |
+| UI-KEY-027 | Ctrl/⌘ Shift D | compare view (`diff_open`) with the two cursor files; *Open in external app…* → `compare_files` |
 | UI-KEY-028 | Ctrl/⌘ Shift L | linked browsing toggles; entering folder in one pane enters same name in other |
 | UI-KEY-029 | shortcuts ignored while typing in an input/editor | F5 inside rename prompt does not copy |
 | UI-KEY-030 | shortcuts disabled while auto-sync locks panes (`frozen`) | F5/F6/F8 make no calls |
+| UI-KEY-037 | Ctrl/⌘ , | Settings opens, also from the filter field |
+| UI-KEY-036 | Alt ← / Alt →, ⌘[ / ⌘] (macOS) | back / forward in the active pane; the folder left gets the cursor back; `historyKey` maps keys only on macOS for ⌘ |
+| UI-KEY-040 | F3 | viewer opens on the cursor file (`viewer_open`), Esc and F3 close it (`viewer_close`); nothing on a folder |
+| UI-KEY-045 | Alt ↓ / Alt ↑, F7 / Shift F7, Alt → / Alt ← in file compare | next / previous change; copy the current change right / left (`diff_apply`); unsaved prompt saves both sides |
+| UI-KEY-041 | 1 / 2 / 3, Ctrl/⌘ F, F3 / Shift F3 in the viewer | text/hex switch (3 needs media); find focuses the field; Enter/F3 next, Shift F3 previous (`viewer_search` backward); Esc closes find, then the viewer |
 | UI-KEY-050 | Ctrl/⌘ Enter (in Find) | matches shown in the pane with relative paths; Backspace returns |
 
 **Mouse**
@@ -819,6 +891,7 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-MOUSE-010 | breadcrumb click navigates | P1 | |
 | UI-MOUSE-011 | dragging the divider between the panes resizes them; arrow keys on it move it; double-click evens them; the split survives a reload | P1 | |
 | UI-MOUSE-012 | the Command Palette toolbar button opens the palette; Open Terminal calls `open_terminal` with the active folder | P1 | |
+| UI-MOUSE-013 | mouse side buttons (buttons 3 and 4) go back and forward in the pane under the pointer; the event default is prevented | P1 | |
 
 **Flows**
 
@@ -854,7 +927,14 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-E2E-028 | narrow window (800×480 min size): names readable, toolbar wraps, no horizontal scroll in panes | P1 | |
 | UI-E2E-029 | Windows path scenario: `C:\Users\…` breadcrumbs and parent navigation | P1 | scenario "windows-paths" |
 | UI-E2E-030 | 5 000 entries render and scroll; cursor End reaches last | P1 | |
+| UI-E2E-040 | *View* in the item menu and the command palette opens the viewer | P1 | |
+| UI-E2E-041 | the viewer has no serious axe violations in text and hex view | P1 | |
+| UI-E2E-050 | double-click a changed file in Compare & Sync opens the compare view; Esc closes only it | P1 | |
+| UI-E2E-051 | palette "Compare Files" opens the compare view; "Use External Compare App" makes Ctrl/⌘ Shift D call `compare_files` | P1 | |
 | UI-E2E-031 | unsaved state survives nothing unexpected: reload restores favorites/servers from backend, not localStorage | P2 | |
+| UI-E2E-034 | a command rebound in Settings runs from its new key, the old key does nothing, the palette shows the new key | P1 | |
+| UI-E2E-035 | Settings appearance and pane choices apply at once and are read at start | P1 | |
+| UI-E2E-036 | a pane set to a folder in Settings opens there at start; one left on "Where it was last time" goes back to the last session (home when there is none) | P1 | |
 | UI-E2E-070 | text search → Show in pane → F5 copies from the real path; copying into the results pane is refused; Back returns | P0 | |
 
 ### 8.15 Full-stack desktop E2E — `DESK` (L7)
@@ -1179,7 +1259,7 @@ cargo insta review
 | Compare & Sync | CMP-*, SYNC-*, CMD-025…029, UI-CMP-007, UI-E2E-015…017, DESK-009 |
 | Auto-sync | LIVE-*, CMD-033, UI-E2E-018/019, UI-KEY-030, DESK-010/011 |
 | Linked browsing | UI-UNIT-014, UI-KEY-028 |
-| Compare Files | DIFF-*, CMD-032, UI-KEY-027, DESK-013 |
+| Compare Files | DIFF-*, CMD-032, CMD-060/061, UI-UNIT-040…042, UI-KEY-027, UI-KEY-045, UI-E2E-050/051, DESK-013 |
 | Multi Rename | REN-*, OPS-BREN-001, CMD-030/031, UI-CMP-006, UI-E2E-020 |
 | Command palette | UI-CMP-003, UI-KEY-025, UI-E2E-024 |
 | Activity & insights | ACT-*, OPS-Q-005, CMD-008, UI-CMP-012, UI-E2E-026 |

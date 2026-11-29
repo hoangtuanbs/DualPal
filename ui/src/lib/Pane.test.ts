@@ -1,65 +1,104 @@
-import { describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/svelte";
-import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/svelte";
 import Pane from "./Pane.svelte";
 import { PaneGroup, PaneState } from "./pane-state.svelte";
-import { FindSession } from "./find-session.svelte";
 import { installMockBackend, tree } from "../../tests/mock-backend";
-import type { Entry } from "./api";
+import { api, type Location } from "./api";
 
-const found = (path: string, kind: "file" | "dir" = "file"): Entry => ({
-  name: path.slice(path.lastIndexOf("/") + 1),
-  path,
-  kind,
-  symlink: false,
-  size: 3,
-  modifiedMs: 1,
-  createdMs: 1,
-  hidden: false,
-  readonly: false,
-  mode: null,
+const at = (path: string): Location => ({ fs: "local", path });
+
+/** A pane that has been to /a, then /b: it is showing /b, with /a behind it. */
+async function paneAtB() {
+  const mock = installMockBackend();
+  mock.setTree("local", tree({ "/a/": "", "/b/": "" }));
+  const p = new PaneState();
+  await p.open(at("/a"));
+  await p.open(at("/b"));
+  return new PaneGroup(p);
+}
+
+/** Dispatch a mouse event with this button; true when the page's default was not prevented. */
+function mouse(el: HTMLElement, type: "mouseup" | "mousedown" | "auxclick", button: number): boolean {
+  const ev = new MouseEvent(type, { button, bubbles: true, cancelable: true });
+  el.dispatchEvent(ev);
+  return !ev.defaultPrevented;
+}
+
+function renderPane(group: PaneGroup) {
+  render(Pane, {
+    props: { group, index: 0, active: true, onfocus: vi.fn(), oncontext: vi.fn(), ondrop: vi.fn() },
+  });
+  return screen.getByTestId("pane-left");
+}
+
+beforeEach(() => {
+  installMockBackend();
+  // jsdom has no layout; the pane watches its width.
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
 });
 
-// jsdom has no layout; the pane measures its list width with bind:clientWidth.
-globalThis.ResizeObserver ??= class {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-} as unknown as typeof ResizeObserver;
+afterEach(() => vi.unstubAllGlobals());
 
-describe("UI-UNIT-056 Pane showing search results", () => {
-  it("lists matches by relative path with a results bar that stops the search and goes back", async () => {
+describe("UI-MOUSE-013 side buttons go back and forward in the pane", () => {
+  it("button 4 (back) and button 5 (forward) on mouse up move this pane", async () => {
+    const group = await paneAtB();
+    const el = renderPane(group);
+
+    expect(mouse(el, "mouseup", 3)).toBe(false); // webview navigation is prevented
+    await waitFor(() => expect(group.current.location).toEqual(at("/a")));
+
+    mouse(el, "mouseup", 4);
+    await waitFor(() => expect(group.current.location).toEqual(at("/b")));
+  });
+
+  it("the auxiliary click is swallowed, but does not move anything", async () => {
+    const group = await paneAtB();
+    const el = renderPane(group);
+
+    expect(mouse(el, "auxclick", 3)).toBe(false);
+    expect(mouse(el, "mousedown", 4)).toBe(false);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(group.current.location).toEqual(at("/b"));
+  });
+
+  it("other buttons are left to the pane", async () => {
+    const group = await paneAtB();
+    const el = renderPane(group);
+
+    expect(mouse(el, "mouseup", 0)).toBe(true);
+    expect(mouse(el, "mouseup", 1)).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(group.current.location).toEqual(at("/b"));
+  });
+});
+
+describe("UI-UNIT-017 history notices in the pane", () => {
+  it("shows which folders were skipped even when the next one fails", async () => {
     const mock = installMockBackend();
-    mock.setTree("local", tree({ "/w/": "", "/w/a/": "", "/w/a/x.txt": "abc", "/w/b.txt": "abc" }));
-    const state = new PaneState();
-    await state.open({ fs: "local", path: "/w" });
-    const session = new FindSession();
-    session.id = 42;
-    session.searching = true;
-    session.folders = 7;
-    session.files = 3;
-    state.showResults({ fs: "local", path: "/w" }, "x", [found("/w/a/x.txt"), found("/w/b.txt")], 42);
-    const group = new PaneGroup(state);
-    render(Pane, { props: { group, index: 0, active: true, onfocus: vi.fn(), oncontext: vi.fn(), ondrop: vi.fn(), search: session } });
-
-    const bar = screen.getByTestId("pane-left-results");
-    expect(bar).toHaveTextContent("Search results for “x” in /w");
-    expect(bar).toHaveTextContent("7 folders, 3 files");
-    const rows = screen.getAllByTestId("pane-left-row");
-    expect(rows.map((r) => r.querySelector(".label")?.textContent)).toEqual(["a/x.txt", "b.txt"]);
-    // Rows keep their real names for drag and drop and tests; the pane is no drop target itself.
-    expect(rows[0].dataset.name).toBe("x.txt");
-    expect(screen.getByTestId("pane-left").dataset.path).toBeUndefined();
-
-    const user = userEvent.setup();
-    await user.click(within(bar).getByRole("button", { name: "Stop" }));
-    // Stop goes to the session (it has no request running here, so nothing is sent).
-    session.searching = false;
-    await waitFor(() => expect(within(bar).queryByRole("button", { name: "Stop" })).toBeNull());
-
-    await user.click(within(bar).getByRole("button", { name: "Close search results" }));
-    await waitFor(() => expect(screen.queryByTestId("pane-left-results")).toBeNull());
-    expect(state.location).toEqual({ fs: "local", path: "/w" });
-    expect(screen.getAllByTestId("pane-left-row").map((r) => r.dataset.name)).toEqual(["a", "b.txt"]);
+    mock.setTree("local", tree({ "/a/": "", "/b/": "", "/c/": "" }));
+    const p = new PaneState();
+    await p.open(at("/a"));
+    await p.open(at("/b"));
+    await p.open(at("/c"));
+    mock.setTree("local", tree({ "/c/": "" })); // /b is gone
+    const real = api.listDir;
+    vi.spyOn(api, "listDir").mockImplementation((loc: Location) =>
+      loc.path === "/a" ? Promise.reject({ kind: "permissionDenied", message: "permission denied: /a" }) : real(loc),
+    );
+    try {
+      renderPane(new PaneGroup(p));
+      await p.back();
+      expect(await screen.findByTestId("pane-left-error")).toHaveTextContent("permission denied: /a");
+      expect(screen.getByTestId("pane-left-notice")).toHaveTextContent("“b”");
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

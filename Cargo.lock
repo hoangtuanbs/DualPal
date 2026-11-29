@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "dualpal"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "dualpal-core",
  "dualpal-testkit",
@@ -1619,6 +1619,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "tauri-plugin-window-state",
  "tempfile",
  "tokio",
  "uuid",
@@ -1626,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "dualpal-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1643,6 +1644,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "insta",
+ "md-5",
+ "memchr",
  "notify",
  "opendal",
  "proptest",
@@ -1655,7 +1658,9 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
+ "similar",
  "suppaftp",
  "sysinfo",
  "tempfile",
@@ -1666,12 +1671,13 @@ dependencies = [
  "trash",
  "uuid",
  "windows-sys 0.61.2",
+ "xxhash-rust",
  "zeroize",
 ]
 
 [[package]]
 name = "dualpal-testkit"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "dualpal-core",
@@ -6383,6 +6389,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-window-state"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d6815cab7b212f9cfe16a9d79d8d22f9e14159e4a9460f7dec1467167a008e3"
+dependencies = [
+ "bitflags 2.13.2",
+ "log",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tauri-runtime"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7833,6 +7854,12 @@ dependencies = [
  "libc",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"

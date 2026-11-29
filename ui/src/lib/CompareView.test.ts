@@ -94,6 +94,20 @@ describe("UI-CMP-007 CompareView", () => {
     expect(rowOf("same.txt")).toHaveClass("same");
   });
 
+  it("compares by size and date or by content, and opens a favorite saved with Size as Size and date", async () => {
+    const be = backend();
+    const left = { fs: "local", path: "/a" };
+    const right = { fs: "local", path: "/b" };
+    const favorite = { id: "fav-1", name: "Docs", left, right, mode: "update" as const, options: { by: "size" as const, toleranceMs: 2000, exclude: [], includeHidden: false } };
+    render(CompareView, {
+      props: { left, right, favorite, nameOf: (fs: string) => fs, onclose: vi.fn(), onsavefavorite: vi.fn(), oncomparefiles: vi.fn(async () => {}) },
+    });
+    const select = screen.getByRole("combobox", { name: "Compare by" });
+    expect([...select.querySelectorAll("option")].map((o) => o.textContent)).toEqual(["Size and date", "Content"]);
+    expect(select).toHaveValue("sizeAndDate");
+    await waitFor(() => expect(be.calls("sync_plan")[0]?.options?.by).toBe("sizeAndDate"));
+  });
+
   it("changes a row's action and sends it as an override", async () => {
     const user = userEvent.setup();
     const be = backend();
@@ -145,6 +159,31 @@ describe("UI-CMP-007 CompareView", () => {
     // A file on one side only cannot be compared.
     await user.dblClick(rowOf("new.txt"));
     expect(p.oncomparefiles).toHaveBeenCalledTimes(1);
+  });
+
+  it("plans again, dropping its overrides, when files were saved in the compare view", async () => {
+    const user = userEvent.setup();
+    const be = backend();
+    const props = {
+      left: { fs: "local", path: "/a" },
+      right: { fs: "local", path: "/b" },
+      nameOf: (fs: string) => fs,
+      onclose: vi.fn(),
+      onsavefavorite: vi.fn(async (f: any) => f),
+      oncomparefiles: vi.fn(async () => {}),
+      refresh: 0,
+    };
+    const { rerender } = render(CompareView, { props });
+    const select = await screen.findByRole("combobox", { name: "Action for both.txt" });
+    await user.selectOptions(select, "copyToLeft");
+    expect(be.calls("sync_plan")).toHaveLength(1);
+    await rerender({ ...props, refresh: 1 });
+    await waitFor(() => expect(be.calls("sync_plan")).toHaveLength(2));
+    await waitFor(() => expect((screen.getByRole("combobox", { name: "Action for both.txt" }) as HTMLSelectElement).value).toBe("skip"));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Action for extra.txt" }), "skip");
+    await user.click(screen.getByRole("button", { name: "Synchronize" }));
+    await waitFor(() => expect(be.calls("run_sync")).toHaveLength(1));
+    expect(be.calls("run_sync")[0]).toEqual({ plan: "plan-1", overrides: { "extra.txt": "skip" } });
   });
 
   it("changing the mode plans again in that mode", async () => {

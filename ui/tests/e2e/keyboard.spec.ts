@@ -343,9 +343,18 @@ test.describe("UI-KEY keyboard", () => {
     await point(page, "left", "a.txt");
     await clearCalls(page);
     await page.keyboard.press(`${MOD}+Shift+d`);
+    // The built-in compare view opens on them.
+    await expect(page.getByTestId("diff-view")).toBeVisible();
+    await expect.poll(() => calls(page, "diff_open")).toEqual([
+      expect.objectContaining({ left: { fs: "local", path: "/home/user/a.txt" }, right: { fs: "local", path: "/home/user/docs/notes.txt" } }),
+    ]);
+    // "Open in external app…" hands the same pair to the compare app.
+    await page.getByRole("button", { name: "Open in external app…" }).click();
     await expect.poll(() => calls(page, "compare_files")).toEqual([
       { left: { fs: "local", path: "/home/user/a.txt" }, right: { fs: "local", path: "/home/user/docs/notes.txt" } },
     ]);
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("diff-view")).toBeHidden();
     // A file of the same name in the other pane wins over its cursor.
     await page.keyboard.press("Tab");
     await page.keyboard.press("Backspace");
@@ -354,9 +363,10 @@ test.describe("UI-KEY keyboard", () => {
     await point(page, "left", "a.txt");
     await clearCalls(page);
     await page.keyboard.press(`${MOD}+Shift+d`);
-    await expect.poll(() => calls(page, "compare_files")).toEqual([
-      { left: { fs: "local", path: "/home/user/a.txt" }, right: { fs: "local", path: "/home/user/a.txt" } },
+    await expect.poll(() => calls(page, "diff_open")).toEqual([
+      expect.objectContaining({ left: { fs: "local", path: "/home/user/a.txt" }, right: { fs: "local", path: "/home/user/a.txt" } }),
     ]);
+    await expect(page.getByTestId("diff-status")).toHaveText("The files are identical");
   });
 
   test("UI-KEY-035 Ctrl/Cmd Shift T opens a terminal in the active pane's folder", async ({ page }) => {
@@ -449,6 +459,21 @@ test.describe("UI-KEY keyboard", () => {
     await expect(row(page, "left", "b.txt")).toHaveCount(0);
     await page.keyboard.press("Escape");
     await expect(row(page, "left", "b.txt")).toBeVisible();
+  });
+
+  test("UI-KEY-037 Ctrl/Cmd , opens Settings, also from a text field", async ({ page }) => {
+    await start(page);
+    await page.keyboard.press(`${MOD}+,`);
+    const settings = page.getByTestId("settings-dialog");
+    await expect(settings).toBeVisible();
+    await expect(settings.getByRole("tab", { name: "Appearance" })).toHaveAttribute("aria-selected", "true");
+    await page.keyboard.press("Escape");
+    await expect(settings).toBeHidden();
+    // From the filter field too.
+    await page.keyboard.press(`${MOD}+f`);
+    await expect(page.getByTestId("pane-left-filter")).toBeFocused();
+    await page.keyboard.press(`${MOD}+,`);
+    await expect(settings).toBeVisible();
   });
 
   test("UI-KEY-029 shortcuts are ignored while typing in a field", async ({ page }) => {

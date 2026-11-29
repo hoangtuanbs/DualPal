@@ -402,6 +402,41 @@ async fn sftp_backend_against_a_real_server() {
         .contains(host));
     let c = connections::connect(&conn, None, opts(None)).await.unwrap();
 
+    // The server's key changes (here: an ed25519 entry swapped for another):
+    // refused with both fingerprints until the user trusts the new one, which
+    // replaces the recorded entry.
+    let recorded = std::fs::read_to_string(&known_hosts).unwrap();
+    if let Some(line) = recorded.lines().find(|l| l.contains(" ssh-ed25519 ")) {
+        let stale = "AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+        let real = line.split(' ').nth(2).unwrap();
+        let swapped = recorded.replace(real, stale);
+        std::fs::write(&known_hosts, format!("# kept\n{swapped}")).unwrap();
+        match connections::connect(&conn, None, opts(None)).await {
+            Err(Error::HostKeyChanged {
+                fingerprint,
+                previous,
+                ..
+            }) => {
+                assert_eq!(fingerprint, fp);
+                assert!(previous.is_some_and(|p| p != fp));
+            }
+            Err(e) => panic!("expected a changed host key, got {e}"),
+            Ok(_) => panic!("expected a changed host key"),
+        }
+        // Trusting some other fingerprint does not replace it.
+        assert!(matches!(
+            connections::connect(&conn, None, opts(Some("SHA256:nope".into()))).await,
+            Err(Error::HostKeyChanged { .. })
+        ));
+        connections::connect(&conn, None, opts(Some(fp.clone())))
+            .await
+            .unwrap();
+        let now = std::fs::read_to_string(&known_hosts).unwrap();
+        assert!(now.starts_with("# kept\n"));
+        assert!(!now.contains(stale));
+        connections::connect(&conn, None, opts(None)).await.unwrap();
+    }
+
     // A wrong password is a sign-in failure, not a crash.
     let pw = Connection {
         endpoint: Endpoint::Sftp {
@@ -441,6 +476,33 @@ async fn sftp_backend_against_a_real_server() {
     assert_eq!(st.mode, Some(0o750));
     assert_eq!(st.modified_ms, Some(1_600_000_000_000));
     c.fs.remove_file(&c.fs.join(&base, "x.sh")).await.unwrap();
+
+    // OPS-COPY-004 — a script uploaded with a copy stays executable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = tmp.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let registry = Arc::new(Registry::with_local());
+        registry.register(c.fs.clone());
+        let q = OperationQueue::new(registry, Arc::new(ActivityLog::in_memory(10)), 1);
+        run(
+            &q,
+            Operation::Copy {
+                sources: vec![Location::new("local", script.to_string_lossy())],
+                destination: Location::new(c.fs.id(), &base),
+                conflict: ConflictPolicy::Fail,
+            },
+        )
+        .await;
+        let up = c.fs.join(&base, "run.sh");
+        assert_eq!(
+            c.fs.stat(&up).await.unwrap().mode.map(|m| m & 0o777),
+            Some(0o755)
+        );
+        c.fs.remove_file(&up).await.unwrap();
+    }
 
     // With DUALPAL_TEST_SFTP_DROP (a command that cuts open SSH sessions,
     // e.g. `docker exec dualpal-test-sftp drop-connections`), an upload that

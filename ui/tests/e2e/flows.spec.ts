@@ -414,7 +414,7 @@ test.describe("UI-E2E find", () => {
 
     // Back on the results pane, Back returns to the folder.
     await page.keyboard.press("Tab");
-    await page.getByTestId("pane-left").getByTitle("Back", { exact: true }).click();
+    await page.getByTestId("pane-left").getByRole("button", { name: "Back", exact: true }).click();
     await expect(page.getByTestId("pane-left-results")).toHaveCount(0);
     await expect(row(page, "left", "a.txt")).toBeVisible();
   });

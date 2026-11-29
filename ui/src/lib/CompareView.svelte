@@ -25,6 +25,8 @@
     onclose,
     onsavefavorite,
     oncomparefiles,
+    paused = false,
+    refresh = 0,
   }: {
     left: Location;
     right: Location;
@@ -36,6 +38,11 @@
     /** Save (or update) a sync favorite from the current settings. */
     onsavefavorite: (fav: SyncFavorite) => Promise<SyncFavorite | null>;
     oncomparefiles: (left: Location, right: Location) => Promise<void>;
+    /** Another window (the file compare view) is open over this one: keys are its own. */
+    paused?: boolean;
+    /** Bumped when files were saved elsewhere (the file compare view): the
+     *  plan and its overrides are stale, so compare again. */
+    refresh?: number;
   } = $props();
 
   // svelte-ignore state_referenced_locally
@@ -47,7 +54,11 @@
   // svelte-ignore state_referenced_locally
   let mode = $state<SyncMode>(favorite?.mode ?? "update");
   // svelte-ignore state_referenced_locally
-  let options = $state<CompareOptions>(favorite?.options ?? defaultCompareOptions());
+  // "By size" now also looks at the dates, the same as "Size and date", so a
+  // favorite saved with it opens with "Size and date".
+  let options = $state<CompareOptions>(
+    favorite ? { ...favorite.options, by: favorite.options.by === "size" ? "sizeAndDate" : favorite.options.by } : defaultCompareOptions(),
+  );
   // svelte-ignore state_referenced_locally
   let excludeText = $state(options.exclude.join("; "));
 
@@ -160,6 +171,14 @@
     };
   });
 
+  // svelte-ignore state_referenced_locally
+  let planned = refresh;
+  $effect(() => {
+    if (refresh === planned) return;
+    planned = refresh;
+    untrack(run);
+  });
+
   function swap() {
     [left, right] = [right, left];
     run();
@@ -249,6 +268,7 @@
     conflict: "Changed on both sides: choose which to keep",
     changedAndDeleted: "Changed on one side, deleted on the other: it is copied back",
     kindMismatch: "A file on one side and a folder on the other: choose which to keep",
+    caseConflict: "Another item here has the same name in different case: rename one first",
   };
 
   const STATE: Record<string, string> = {
@@ -269,6 +289,7 @@
   }
 
   function keydown(e: KeyboardEvent) {
+    if (paused) return;
     const t = e.target as HTMLElement;
     if (e.key === "Escape") {
       e.stopPropagation();
@@ -325,7 +346,6 @@
         Compare by
         <select bind:value={options.by} onchange={run}>
           <option value={"sizeAndDate" satisfies CompareBy}>Size and date</option>
-          <option value={"size" satisfies CompareBy}>Size</option>
           <option value={"content" satisfies CompareBy}>Content</option>
         </select>
       </label>
