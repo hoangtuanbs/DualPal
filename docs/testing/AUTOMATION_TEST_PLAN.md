@@ -732,6 +732,7 @@ Setup: `vitest.config.ts` at repo root reusing `vite.config.ts`, `environment: "
 | UI-UNIT-027 | `SettingsDialog` keyboard: record, conflict → Replace, reserved key note, Reset (asks when another command has the default key), Reset All | P1 | |
 | UI-UNIT-028 | the update check, About switch, Skip, Editor… and Compare App flows write only their fields (`update_settings`), so a Settings change made meanwhile is kept | P1 | |
 | UI-UNIT-029 | `SettingsDialog` keeps Tab inside the window and gives the focus back when it closes | P1 | |
+| UI-UNIT-017 | `PaneState` back/forward history | P1 | push on each folder change; new navigation clears forward; cap 100; cursor restored; missing folder and disconnected server skipped with notice |
 | UI-CMP-001 | `Dialog` focus trap, Esc cancels, Enter confirms | P0 | |
 | UI-CMP-002 | `ContextMenu` keyboard navigation, closes on outside click | P1 | |
 | UI-CMP-003 | `CommandPalette` fuzzy filter, arrow keys, Enter runs, lists servers/favorites/syncs | P0 | |
@@ -787,6 +788,7 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-KEY-029 | shortcuts ignored while typing in an input/editor | F5 inside rename prompt does not copy |
 | UI-KEY-030 | shortcuts disabled while auto-sync locks panes (`frozen`) | F5/F6/F8 make no calls |
 | UI-KEY-037 | Ctrl/⌘ , | Settings opens, also from the filter field |
+| UI-KEY-036 | Alt ← / Alt →, ⌘[ / ⌘] (macOS) | back / forward in the active pane; the folder left gets the cursor back; `historyKey` maps keys only on macOS for ⌘ |
 
 **Mouse**
 
@@ -804,6 +806,7 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-MOUSE-010 | breadcrumb click navigates | P1 | |
 | UI-MOUSE-011 | dragging the divider between the panes resizes them; arrow keys on it move it; double-click evens them; the split survives a reload | P1 | |
 | UI-MOUSE-012 | the Command Palette toolbar button opens the palette; Open Terminal calls `open_terminal` with the active folder | P1 | |
+| UI-MOUSE-013 | mouse side buttons (buttons 3 and 4) go back and forward in the pane under the pointer; the event default is prevented | P1 | |
 
 **Flows**
 
@@ -842,7 +845,7 @@ Setup: `playwright.config.ts` at repo root; `webServer: { command: "npx vite bui
 | UI-E2E-031 | unsaved state survives nothing unexpected: reload restores favorites/servers from backend, not localStorage | P2 | |
 | UI-E2E-034 | a command rebound in Settings runs from its new key, the old key does nothing, the palette shows the new key | P1 | |
 | UI-E2E-035 | Settings appearance and pane choices apply at once and are read at start | P1 | |
-| UI-E2E-036 | a pane set to open its last folder that leaves it and comes back within the save delay saves nothing | P1 | |
+| UI-E2E-036 | a pane set to a folder in Settings opens there at start; one left on "Where it was last time" goes back to the last session (home when there is none) | P1 | |
 
 ### 8.15 Full-stack desktop E2E — `DESK` (L7)
 

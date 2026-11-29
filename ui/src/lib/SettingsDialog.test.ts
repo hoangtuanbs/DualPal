@@ -61,7 +61,7 @@ describe("SettingsDialog", () => {
     await waitFor(() =>
       expect(lastPatch()).toEqual({
         paneStart: [
-          { mode: "home", folder: null },
+          { mode: "last", folder: null },
           { mode: "folder", folder: "/srv/data" },
         ],
       }),

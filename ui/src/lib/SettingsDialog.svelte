@@ -118,7 +118,7 @@
     change({ hiddenColumns: [...hidden] });
   }
 
-  const paneStart = (i: number): PaneStart => s.paneStart?.[i] ?? { mode: "home", folder: null };
+  const paneStart = (i: number): PaneStart => s.paneStart?.[i] ?? { mode: "last", folder: null };
 
   function setPaneStart(i: number, patch: Partial<PaneStart>) {
     const both = [paneStart(0), paneStart(1)];
@@ -238,8 +238,8 @@
   }
 
   const START_MODES: { id: StartMode; label: string }[] = [
+    { id: "last", label: "Where it was last time" },
     { id: "home", label: "Home folder" },
-    { id: "last", label: "Last folder" },
     { id: "folder", label: "This folder:" },
   ];
 </script>

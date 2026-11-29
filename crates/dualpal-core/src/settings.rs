@@ -44,8 +44,8 @@ pub struct Settings {
     /// What each pane (left, right) opens at start. Missing entries mean
     /// the home folder, as before this setting existed.
     pub pane_start: Vec<PaneStart>,
-    /// The local folder each pane (left, right) last showed, for
-    /// [`StartMode::Last`].
+    /// The local folder each pane (left, right) last showed. No longer
+    /// written: [`StartMode::Last`] now restores the last session instead.
     pub last_folders: Vec<Option<String>>,
     /// Keyboard shortcuts changed from the defaults: command id → key
     /// combinations such as `Mod+Shift+P` or `F5`. An empty list unbinds the
@@ -101,7 +101,8 @@ choice!(
     Density { Normal = "normal", Compact = "compact" }
 );
 choice!(
-    /// What a pane shows when the app starts.
+    /// What a pane shows when the app starts. `Last` (the UI's default when
+    /// nothing is chosen) restores the pane's tabs from the last session.
     StartMode { Home = "home", Last = "last", Folder = "folder" }
 );
 

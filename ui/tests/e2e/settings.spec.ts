@@ -71,18 +71,12 @@ test.describe("UI-E2E settings", () => {
     await expect(columns).not.toContainText("Size");
   });
 
-  test("UI-E2E-036 a pane that leaves its last folder and comes back at once saves nothing", async ({ page }) => {
+  test("UI-E2E-036 a pane set to a folder in Settings opens there; the other goes back to the last session", async ({ page }) => {
+    const folder = { mode: "folder", folder: "/home/user/docs" };
     const last = { mode: "last", folder: null };
-    await openApp(page, { ...defaultScenario, settings: { paneStart: [last, last], lastFolders: ["/home/user", "/home/user"] } });
-    await expect(row(page, "left", "a.txt")).toBeVisible();
-    await clearCalls(page);
-    await point(page, "left", "docs");
-    await page.keyboard.press("Enter");
+    await openApp(page, { ...defaultScenario, settings: { paneStart: [folder, last] } });
     await expect(row(page, "left", "notes.txt")).toBeVisible();
-    await page.keyboard.press("Backspace");
-    await expect(row(page, "left", "a.txt")).toBeVisible();
-    // Longer than the wait before a folder is saved.
-    await page.waitForTimeout(1500);
-    expect((await calls(page, "update_settings")).map((a) => a.patch)).toEqual([]);
+    // No session was saved, so the last-session pane starts at home.
+    await expect(row(page, "right", "a.txt")).toBeVisible();
   });
 });

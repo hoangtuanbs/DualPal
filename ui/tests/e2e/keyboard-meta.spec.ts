@@ -44,6 +44,7 @@ const COVERED_BY: Record<string, string> = {
   "Ctrl/⌘ F": "UI-KEY-034",
   "Ctrl/⌘ Shift T": "UI-KEY-035",
   "Ctrl/⌘ ,": "UI-KEY-037",
+  "Alt ← / Alt →, ⌘[ / ⌘] on macOS": "UI-KEY-036",
 };
 
 const root = join(here, "..", "..", "..");

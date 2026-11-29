@@ -55,6 +55,46 @@ export interface FindProgress {
   folders: number;
 }
 
+/** Hash algorithms of the Checksums dialog; the names match the Rust enum. */
+export type ChecksumAlgorithm = "md5" | "sha1" | "sha256" | "xxh128";
+
+/** One file in a checksum calculation. Exactly one of `hash` and `error` is set. */
+export interface ChecksumEntry {
+  /** Path relative to the folder, with "/" between the parts. */
+  path: string;
+  hash: string | null;
+  error: string | null;
+}
+
+/** Progress of a running checksum calculation or verification (`checksum-progress`). */
+export interface ChecksumProgress {
+  request: number;
+  filesDone: number;
+  filesTotal: number;
+  bytesDone: number;
+  /** Bytes to read in all; zero when unknown (verification). */
+  bytesTotal: number;
+  current: string;
+}
+
+export type VerifyStatus = "ok" | "failed" | "missing";
+
+/** One line of a checksum file, checked. */
+export interface VerifyEntry {
+  path: string;
+  status: VerifyStatus;
+  expected: string;
+  actual: string | null;
+  error: string | null;
+}
+
+export interface VerifyReport {
+  entries: VerifyEntry[];
+  ok: number;
+  failed: number;
+  missing: number;
+}
+
 export type ConflictPolicy = "fail" | "skip" | "overwrite";
 
 export type Operation =
@@ -75,6 +115,8 @@ export interface ErrorInfo {
   message: string;
   /** SSH host key or FTPS certificate fingerprint, for `unknownHost` and `hostKeyChanged`. */
   fingerprint?: string;
+  /** The fingerprint recorded before, for `hostKeyChanged`, when it could be read. */
+  previousFingerprint?: string;
 }
 
 export interface Progress {
@@ -206,7 +248,7 @@ export interface SshConfigHost {
   identityFile: string | null;
 }
 
-export type EditStatus = "watching" | "uploading" | "uploaded" | "failed" | "stopped";
+export type EditStatus = "watching" | "uploading" | "uploaded" | "failed" | "conflict" | "stopped";
 
 export interface EditSession {
   id: string;
@@ -343,7 +385,8 @@ export type SyncReason =
   | "targetChanged"
   | "conflict"
   | "changedAndDeleted"
-  | "kindMismatch";
+  | "kindMismatch"
+  | "caseConflict";
 
 export interface Totals {
   files: number;
@@ -501,6 +544,7 @@ export const api = {
   openPath: (location: Location) => invoke<void>("open_path", { location }),
   openTerminal: (location: Location) => invoke<void>("open_terminal", { location }),
   aboutInfo: () => invoke<AboutInfo>("about_info"),
+  thirdPartyNotices: () => invoke<string>("third_party_notices"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   latestRelease: () => invoke<ReleaseInfo>("latest_release"),
   /** Download and verify the installer of release `version`; returns its file name. */
@@ -517,6 +561,16 @@ export const api = {
   findFiles: (location: Location, query: string, request: number) =>
     invoke<SearchResult>("find_files", { location, query, request }),
   cancelFindFiles: (request: number) => invoke<void>("cancel_find_files", { request }),
+  /** Hash `names` (items in `folder`) with `algorithm`. `request` names the run for `cancelChecksum`. */
+  checksumCalculate: (folder: Location, names: string[], algorithm: ChecksumAlgorithm, request: number) =>
+    invoke<ChecksumEntry[]>("checksum_calculate", { folder, names, algorithm, request }),
+  /** Check the files listed in the checksum file `file`. */
+  checksumVerify: (file: Location, algorithm: ChecksumAlgorithm, request: number) =>
+    invoke<VerifyReport>("checksum_verify", { file, algorithm, request }),
+  cancelChecksum: (request: number) => invoke<void>("cancel_checksum", { request }),
+  /** Write `entries` as a checksum file named `fileName` in `folder`. Returns the new file. */
+  checksumSave: (folder: Location, fileName: string, algorithm: ChecksumAlgorithm, entries: ChecksumEntry[], overwrite: boolean) =>
+    invoke<Location>("checksum_save", { folder, fileName, algorithm, entries, overwrite }),
   readText: (location: Location, maxBytes: number) => invoke<TextFile>("read_text", { location, maxBytes }),
   writeText: (location: Location, text: string) => invoke<void>("write_text", { location, text }),
   connections: () => invoke<ConnectionView[]>("connections"),
@@ -544,6 +598,9 @@ export const api = {
   editSessions: () => invoke<EditSession[]>("edit_sessions"),
   stopEditSession: (id: string) => invoke<boolean>("stop_edit_session", { id }),
   uploadEditSession: (id: string) => invoke<EditSession>("upload_edit_session", { id }),
+  /** A save held because the server copy changed: overwrite the server copy, or skip this save. */
+  resolveEditConflict: (id: string, overwrite: boolean) =>
+    invoke<EditSession>("resolve_edit_conflict", { id, overwrite }),
   previewPath: (location: Location) => invoke<string>("preview_path", { location }),
   secretsStatus: () => invoke<VaultStatus>("secrets_status"),
   /** Set a master password; saved passwords move from the system store into an encrypted vault. */
@@ -562,6 +619,9 @@ export const api = {
   updateSettings: (patch: Partial<Settings>) => invoke<Settings>("update_settings", { patch }),
   /** Settings… chosen in the macOS app menu. */
   onOpenSettings: (cb: () => void): Promise<UnlistenFn> => listen("open-settings", () => cb()),
+  /** The last session as it was saved; check it with `parseSession` before use. */
+  session: () => invoke<unknown>("session"),
+  saveSession: (session: object) => invoke<void>("save_session", { session }),
   syncPlan: (left: Location, right: Location, mode: SyncMode, options: CompareOptions) =>
     invoke<SyncPreview>("sync_plan", { left, right, mode, options }),
   cancelCompare: () => invoke<void>("cancel_compare"),
@@ -573,6 +633,9 @@ export const api = {
   /** Matches of a running `findFiles` search, as they are found. */
   onFindProgress: (cb: (p: FindProgress) => void): Promise<UnlistenFn> =>
     listen<FindProgress>("find-files-progress", (e) => cb(e.payload)),
+  /** Progress of a running checksum calculation or verification. */
+  onChecksumProgress: (cb: (p: ChecksumProgress) => void): Promise<UnlistenFn> =>
+    listen<ChecksumProgress>("checksum-progress", (e) => cb(e.payload)),
   onCompareProgress: (cb: (p: { folders: number; current: string }) => void): Promise<UnlistenFn> =>
     listen<{ folders: number; current: string }>("compare-progress", (e) => cb(e.payload)),
   renamePreview: (rules: RenameRule[], inputs: RenameInput[], others: string[]) =>

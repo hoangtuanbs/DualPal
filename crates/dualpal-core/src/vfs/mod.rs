@@ -8,7 +8,9 @@
 mod davput;
 mod ftp;
 mod local;
+pub mod names;
 pub mod posix;
+mod replace;
 mod s3;
 mod sftp;
 mod text;
@@ -16,6 +18,7 @@ pub mod wsl;
 
 pub use ftp::{FtpFs, FtpParams, FtpSecurity};
 pub use local::LocalFs;
+pub use replace::{part_path, rename_over, write_file_atomic};
 pub use s3::{S3Fs, S3Params, WebDavParams};
 pub use sftp::{parse_ssh_config, ssh_config_hosts, SftpFs, SftpParams, SshConfigHost};
 pub use text::{read_text, write_text, TextFile};
@@ -81,17 +84,17 @@ impl Entry {
     }
 }
 
-/// Whether `name`, coming from another file system (a server), is a plain
-/// file name on the local disk: not empty, not `.`/`..`, and without path
-/// separators or (on Windows) drive letters, which would let it point
-/// outside the folder it is joined onto.
+/// Whether `name`, coming from another file system (a server), can be
+/// written to the local disk as it is: it can't point outside the folder it
+/// is joined onto (no `..`, separators or, on Windows, drive letters) and it
+/// follows the disk's naming rules (see [`names::local_name_problem`]).
 pub fn is_safe_local_name(name: &str) -> bool {
-    let bad_char = |c: char| c == '/' || c == '\0' || (cfg!(windows) && (c == '\\' || c == ':'));
-    !name.is_empty() && name != "." && name != ".." && !name.contains(bad_char)
+    names::local_name_problem(name).is_none()
 }
 
 /// `name` made safe to use as a local file name (see [`is_safe_local_name`]):
-/// unsafe characters become `_`.
+/// path separators, `:` and control characters become `_` on every system,
+/// and the rest of the disk's naming rules are applied by [`names::sanitize`].
 pub fn safe_local_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -103,10 +106,7 @@ pub fn safe_local_name(name: &str) -> String {
             }
         })
         .collect();
-    match cleaned.as_str() {
-        "" | "." | ".." => "file".to_string(),
-        _ => cleaned,
-    }
+    names::sanitize(&cleaned, names::NameRules::LOCAL)
 }
 
 pub type Reader = Box<dyn AsyncRead + Send + Unpin>;
@@ -147,6 +147,16 @@ pub trait FileSystem: Send + Sync {
     async fn open_read(&self, path: &str) -> Result<Reader>;
     /// Create or truncate a file for writing.
     async fn open_write(&self, path: &str) -> Result<Writer>;
+    /// Create a new file for writing; [`Error::AlreadyExists`] if one is
+    /// there. Local disks and SFTP check and create in one step, so a file
+    /// made meanwhile by someone else is never written over. Elsewhere it
+    /// checks first, which leaves a short window.
+    async fn open_write_new(&self, path: &str) -> Result<Writer> {
+        if self.exists(path).await? {
+            return Err(Error::AlreadyExists(path.to_string()));
+        }
+        self.open_write(path).await
+    }
     /// Open a file for reading, starting `offset` bytes in.
     async fn open_read_at(&self, path: &str, offset: u64) -> Result<Reader> {
         use tokio::io::AsyncReadExt;
@@ -180,6 +190,12 @@ pub trait FileSystem: Send + Sync {
     /// storage is faster with several, since each file waits on the network.
     fn parallel_transfers(&self) -> usize {
         1
+    }
+    /// True if a new file copied here should get the source file's
+    /// permission bits (so a script stays executable). Only backends where
+    /// [`FileSystem::set_mode`] is cheap and meaningful say yes.
+    fn copies_modes(&self) -> bool {
+        false
     }
     /// Move an item to the system Trash / Recycle Bin.
     async fn trash(&self, path: &str) -> Result<()> {

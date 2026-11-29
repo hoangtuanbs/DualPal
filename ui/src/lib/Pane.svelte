@@ -56,7 +56,10 @@
     void pane.filter;
     const row = list?.querySelector<HTMLElement>(`[data-index="${pane.cursor}"]`);
     if (!list || !row || list.clientHeight === 0) return;
-    const top = row.offsetTop; // .list is position: relative
+    // The first entry of a date group scrolls in with its header.
+    const before = row.previousElementSibling;
+    const head = before instanceof HTMLElement && before.classList.contains("group-header") ? before : row;
+    const top = head.offsetTop; // .list is position: relative
     const bottom = top + row.offsetHeight;
     if (top < list.scrollTop) list.scrollTop = top;
     else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
@@ -85,6 +88,17 @@
     }
     return out;
   });
+
+  /** The mouse's side buttons (4 = back, 5 = forward) go back and forward in
+   *  this pane. The webview's own navigation is stopped on every event. */
+  function sideButton(e: MouseEvent) {
+    if (e.button !== 3 && e.button !== 4) return;
+    e.preventDefault();
+    if (e.type !== "mouseup") return;
+    onfocus();
+    if (e.button === 3) pane.back();
+    else pane.forward();
+  }
 
   // ---- drag and drop ------------------------------------------------------
   // Pointer events rather than HTML drag and drop, which the Windows webview
@@ -249,7 +263,7 @@
   }
 
   const summary = $derived.by(() => {
-    const n = pane.visible.length;
+    const n = pane.filtered.length;
     const sel = pane.selected.size;
     const items = `${n} ${n === 1 ? "item" : "items"}`;
     let base = sel ? `${sel} of ${items} selected` : items;
@@ -259,6 +273,69 @@
 </script>
 
 <svelte:window onkeydown={keydown} />
+
+{#snippet item(entry: Entry, i: number)}
+  {#if pane.view === "list"}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div
+      class="row"
+      class:cursor={i === pane.cursor}
+      class:selected={pane.selected.has(entry.path)}
+      class:hidden-file={entry.hidden}
+      class:drop-target={drag.target?.pane === index && drag.target.row === entry.path}
+      data-index={i}
+      data-dir={entry.kind === "dir" ? entry.path : undefined}
+      data-name={entry.name}
+      data-testid={`pane-${side}-row`}
+      role="option"
+      aria-selected={pane.selected.has(entry.path)}
+      tabindex="-1"
+      title={entry.modifiedMs != null ? `${entry.name} — modified ${formatDate(entry.modifiedMs)}` : entry.name}
+      onclick={(e) => click(e, entry, i)}
+      ondblclick={() => pane.activate(entry)}
+      onpointerdown={(e) => pointerdown(e, entry, i)}
+      oncontextmenu={(e) => contextmenu(e, entry, i)}
+    >
+      <span class="name">
+        <span class="icon" aria-hidden="true">{glyph(entry)}</span>
+        <span class="label">{entry.name}</span>
+        {#if entry.symlink}<span class="badge" title="Symbolic link">↪</span>{/if}
+      </span>
+      {#if !hideSize}<span class="size">{sizeText(entry)}</span>{/if}
+      {#if !hideDate}<span class="date">{formatShortDate(entry.modifiedMs)}</span>{/if}
+    </div>
+  {:else}
+    {@const thumb = thumbnailUrl(pane.location, entry)}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div
+      class="cell"
+      class:cursor={i === pane.cursor}
+      class:selected={pane.selected.has(entry.path)}
+      class:hidden-file={entry.hidden}
+      class:drop-target={drag.target?.pane === index && drag.target.row === entry.path}
+      data-index={i}
+      data-dir={entry.kind === "dir" ? entry.path : undefined}
+      data-name={entry.name}
+      role="option"
+      aria-selected={pane.selected.has(entry.path)}
+      tabindex="-1"
+      title={entry.name}
+      onclick={(e) => click(e, entry, i)}
+      ondblclick={() => pane.activate(entry)}
+      onpointerdown={(e) => pointerdown(e, entry, i)}
+      oncontextmenu={(e) => contextmenu(e, entry, i)}
+    >
+      <div class="thumb">
+        {#if thumb}
+          <img src={thumb} alt="" loading="lazy" decoding="async" draggable="false" />
+        {:else}
+          <span class="big-icon" aria-hidden="true">{glyph(entry)}</span>
+        {/if}
+      </div>
+      <span class="cell-label">{entry.name}</span>
+    </div>
+  {/if}
+{/snippet}
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <section
@@ -273,6 +350,9 @@
   data-path={pane.location?.path}
   data-title={pane.title}
   onclick={onfocus}
+  onmousedown={sideButton}
+  onmouseup={sideButton}
+  onauxclick={sideButton}
 >
   {#if group.tabs.length > 1}
     <div class="tabs" role="tablist">
@@ -290,8 +370,8 @@
   {/if}
   <header>
     <div class="nav">
-      <button title="Back" disabled={!pane.canBack} onclick={() => pane.back()}>‹</button>
-      <button title="Forward" disabled={!pane.canForward} onclick={() => pane.forward()}>›</button>
+      <button title="Back (Alt+←, or the mouse's back button)" aria-label="Back" disabled={!pane.canBack} onclick={() => pane.back()}>‹</button>
+      <button title="Forward (Alt+→, or the mouse's forward button)" aria-label="Forward" disabled={!pane.canForward} onclick={() => pane.forward()}>›</button>
       <button title="Enclosing folder (Backspace)" onclick={() => pane.up()}>↑</button>
     </div>
     <nav class="crumbs" aria-label="Path" data-testid={`pane-${side}-crumbs`} bind:this={crumbsEl}>
@@ -345,69 +425,45 @@
       oncontext(e.clientX, e.clientY, null);
     }}
   >
+    {#if pane.notice}
+      <p class="message notice" data-testid={`pane-${side}-notice`}>{pane.notice}</p>
+    {/if}
     {#if pane.error}
       <p class="message error" data-testid={`pane-${side}-error`}>{pane.error}</p>
-    {:else if pane.visible.length === 0 && !pane.loading}
+    {:else if !pane.notice && pane.filtered.length === 0 && !pane.loading}
       <p class="message">{pane.filter ? "No items match the filter." : "This folder is empty."}</p>
     {/if}
-    {#each pane.visible as entry, i (entry.path)}
-      {#if pane.view === "list"}
-        <div
-          class="row"
-          class:cursor={i === pane.cursor}
-          class:selected={pane.selected.has(entry.path)}
-          class:hidden-file={entry.hidden}
-          class:drop-target={drag.target?.pane === index && drag.target.row === entry.path}
-          data-index={i}
-          data-dir={entry.kind === "dir" ? entry.path : undefined}
-          data-name={entry.name}
-          data-testid={`pane-${side}-row`}
-          role="option"
-          aria-selected={pane.selected.has(entry.path)}
-          tabindex="-1"
-          title={entry.modifiedMs != null ? `${entry.name} — modified ${formatDate(entry.modifiedMs)}` : entry.name}
-          onclick={(e) => click(e, entry, i)}
-          ondblclick={() => pane.activate(entry)}
-          onpointerdown={(e) => pointerdown(e, entry, i)}
-          oncontextmenu={(e) => contextmenu(e, entry, i)}
-        >
-          <span class="name">
-            <span class="icon" aria-hidden="true">{glyph(entry)}</span>
-            <span class="label">{entry.name}</span>
-            {#if entry.symlink}<span class="badge" title="Symbolic link">↪</span>{/if}
-          </span>
-          {#if !hideSize}<span class="size">{sizeText(entry)}</span>{/if}
-          {#if !hideDate}<span class="date">{formatShortDate(entry.modifiedMs)}</span>{/if}
+    {#each pane.sections as section (section.id)}
+      {#if section.label}
+        <div class="section" role="group" aria-label={section.label}>
+          <!-- Keeps focus on the list, so the keys go on working on the files. -->
+          <button
+            class="group-header"
+            class:collapsed={section.collapsed}
+            aria-expanded={!section.collapsed}
+            tabindex="-1"
+            title={section.collapsed ? "Show this group" : "Hide this group"}
+            data-testid={`pane-${side}-group`}
+            onpointerdown={(e) => {
+              e.preventDefault();
+              listEl?.focus({ preventScroll: true });
+            }}
+            onclick={() => pane.toggleGroup(section.id)}
+          >
+            <span class="chevron" aria-hidden="true">›</span>
+            <span class="group-label">{section.label}</span>
+            <span class="group-count">{section.entries.length}</span>
+          </button>
+          {#if !section.collapsed}
+            {#each section.entries as entry, j (entry.path)}
+              {@render item(entry, section.start + j)}
+            {/each}
+          {/if}
         </div>
       {:else}
-        {@const thumb = thumbnailUrl(pane.location, entry)}
-        <div
-          class="cell"
-          class:cursor={i === pane.cursor}
-          class:selected={pane.selected.has(entry.path)}
-          class:hidden-file={entry.hidden}
-          class:drop-target={drag.target?.pane === index && drag.target.row === entry.path}
-          data-index={i}
-          data-dir={entry.kind === "dir" ? entry.path : undefined}
-          data-name={entry.name}
-          role="option"
-          aria-selected={pane.selected.has(entry.path)}
-          tabindex="-1"
-          title={entry.name}
-          onclick={(e) => click(e, entry, i)}
-          ondblclick={() => pane.activate(entry)}
-          onpointerdown={(e) => pointerdown(e, entry, i)}
-          oncontextmenu={(e) => contextmenu(e, entry, i)}
-        >
-          <div class="thumb">
-            {#if thumb}
-              <img src={thumb} alt="" loading="lazy" decoding="async" draggable="false" />
-            {:else}
-              <span class="big-icon" aria-hidden="true">{glyph(entry)}</span>
-            {/if}
-          </div>
-          <span class="cell-label">{entry.name}</span>
-        </div>
+        {#each section.entries as entry, j (entry.path)}
+          {@render item(entry, section.start + j)}
+        {/each}
       {/if}
     {/each}
   </div>
@@ -476,6 +532,50 @@
   }
   .columns {
     border-bottom: 1px solid var(--border);
+  }
+  /* The rows and cells of a group sit in the list's own layout. */
+  .section {
+    display: contents;
+  }
+  .group-header {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    margin-top: 6px;
+    padding: 4px 12px 2px;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    background: none;
+    color: var(--accent);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .list.grid .group-header {
+    padding-left: 4px;
+  }
+  .section:first-of-type .group-header {
+    margin-top: 0;
+  }
+  .group-header:hover {
+    background: var(--stripe);
+  }
+  .chevron {
+    display: inline-block;
+    width: 10px;
+    color: var(--muted);
+    transform: rotate(90deg);
+    transition: transform 0.1s;
+  }
+  .group-header.collapsed .chevron {
+    transform: none;
+  }
+  .group-count {
+    color: var(--muted);
+    font-size: 11px;
   }
   .filter {
     padding: 6px 10px;
@@ -558,7 +658,8 @@
     border-radius: 5px;
     margin: 0 4px;
   }
-  .row:nth-child(even) {
+  /* Counts rows only, so that each date group starts unstriped below its header. */
+  .row:where(:nth-child(even of .row)) {
     background: var(--stripe);
   }
   .pane.drop-target .list {
@@ -617,6 +718,9 @@
   .message.error {
     color: var(--danger);
   }
+  .message.notice {
+    color: var(--muted);
+  }
   .tabs {
     display: flex;
     gap: 1px;
@@ -665,12 +769,15 @@
   .list.grid {
     display: grid;
     grid-template-columns: repeat(var(--cols), minmax(0, 1fr));
-    grid-auto-rows: 124px;
+    /* Cells set their own height, so that date group headers stay short. */
+    grid-auto-rows: auto;
     gap: 4px;
     padding: 8px;
     align-content: start;
   }
   .cell {
+    box-sizing: border-box;
+    height: 124px;
     display: flex;
     flex-direction: column;
     align-items: center;

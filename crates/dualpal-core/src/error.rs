@@ -24,9 +24,14 @@ pub enum Error {
     /// The server's host key is not in known_hosts yet; the user must confirm it.
     #[error("unknown host {host}, key fingerprint {fingerprint}")]
     UnknownHost { host: String, fingerprint: String },
-    /// The server's host key differs from the one in known_hosts.
+    /// The server's host key differs from the one in known_hosts. `previous`
+    /// is the fingerprint recorded before, when it can be read.
     #[error("the host key of {host} has changed (now {fingerprint}); this could be an attack")]
-    HostKeyChanged { host: String, fingerprint: String },
+    HostKeyChanged {
+        host: String,
+        fingerprint: String,
+        previous: Option<String>,
+    },
     /// Saved passwords are protected by a master password that has not been
     /// entered yet in this run of the app.
     #[error("saved passwords are locked; enter the master password to unlock them")]
@@ -37,6 +42,25 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+    /// Several items failed (an operation carried on past each failure).
+    /// Holds at least two errors; its kind is the first one's.
+    #[error("{} items failed: {}", .0.len(), list_errors(.0))]
+    Several(Vec<Error>),
+}
+
+/// The first few errors, then how many more.
+fn list_errors(errors: &[Error]) -> String {
+    const SHOWN: usize = 5;
+    let mut s = errors
+        .iter()
+        .take(SHOWN)
+        .map(|e| e.to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if errors.len() > SHOWN {
+        s.push_str(&format!("; and {} more", errors.len() - SHOWN));
+    }
+    s
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -69,6 +93,17 @@ impl Error {
             Error::HostKeyChanged { .. } => "hostKeyChanged",
             Error::Locked => "locked",
             Error::Io { .. } => "io",
+            Error::Several(errors) => errors.first().map_or("io", Error::kind),
+        }
+    }
+
+    /// One error for a list of failures: `None` when empty, the error
+    /// itself when there is one, [`Error::Several`] otherwise.
+    pub fn combine(mut errors: Vec<Error>) -> Option<Error> {
+        match errors.len() {
+            0 => None,
+            1 => errors.pop(),
+            _ => Some(Error::Several(errors)),
         }
     }
 }
@@ -78,13 +113,20 @@ impl Error {
 impl Serialize for Error {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut st = s.serialize_struct("Error", 3)?;
+        let mut st = s.serialize_struct("Error", 4)?;
         st.serialize_field("kind", self.kind())?;
         st.serialize_field("message", &self.to_string())?;
         if let Error::UnknownHost { fingerprint, .. } | Error::HostKeyChanged { fingerprint, .. } =
             self
         {
             st.serialize_field("fingerprint", fingerprint)?;
+        }
+        if let Error::HostKeyChanged {
+            previous: Some(previous),
+            ..
+        } = self
+        {
+            st.serialize_field("previousFingerprint", previous)?;
         }
         st.end()
     }
