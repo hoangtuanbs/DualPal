@@ -6,6 +6,7 @@
 //!   create folder) that reports live progress and supports cancellation.
 //! * [`activity`] — a persistent log of finished operations.
 //! * [`folder_size`] — the total size and item counts of a folder.
+//! * [`checksum`] — MD5, SHA-1, SHA-256 and XXH128 checksums, and verification.
 //! * [`search`] — find files by name below a folder.
 //! * [`connections`] — saved SFTP and S3 connections with their favorites.
 //! * [`vault`] — the optional master password that encrypts saved secrets.
@@ -18,11 +19,13 @@
 //! * [`upgrade`] — pick, download and verify the installer for an upgrade.
 //! * [`import`] — read saved servers from WinSCP, FileZilla and Cyberduck exports.
 //! * [`viewer`] — the file viewer: byte ranges, encodings and streamed search.
+//! * [`session`] — the last session's tabs, folders and layout.
 //!
 //! Nothing in this crate depends on Tauri, so it can be tested on any OS and
 //! reused by other front ends (CLI, tests).
 
 pub mod activity;
+pub mod checksum;
 pub mod compare;
 pub mod connections;
 pub mod diff;
@@ -38,7 +41,9 @@ pub mod releases;
 pub mod remote_edit;
 pub mod rename;
 pub mod search;
+pub mod session;
 pub mod settings;
+pub mod store_file;
 pub mod sync;
 pub mod terminal;
 pub mod upgrade;

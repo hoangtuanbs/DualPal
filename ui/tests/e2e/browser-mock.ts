@@ -19,8 +19,10 @@ export interface ServerScenario {
   remembered?: boolean;
   /** Host key / certificate fingerprint to confirm on first contact. */
   fingerprint?: string;
-  /** The server's key changed since it was trusted: refuse to connect. */
+  /** The server's key changed since it was trusted: refuse to connect until the
+   *  user confirms this fingerprint. */
   hostKeyChanged?: boolean;
+  previousFingerprint?: string;
 }
 
 export interface BrowserScenario {
@@ -33,6 +35,8 @@ export interface BrowserScenario {
   servers?: Record<string, ServerScenario>;
   /** Saved passwords are protected by this master password, locked at start. */
   masterPassword?: string;
+  /** Saved settings at start (settings.json). */
+  settings?: Record<string, unknown>;
 }
 
 /** A backend call the app made, as recorded by the mock. */
@@ -165,7 +169,6 @@ export function installBrowserMock(scenario: BrowserScenario) {
   const viewerSessions: Uint8Array[] = [];
   /** Open compares (diff_*), by session - 1: both sides' lines. */
   const diffSessions: { locs: Location[]; lines: string[][]; dirty: boolean[]; options: any; revision: number; hunks: any[] }[] = [];
-  let settings: any = { editor: null, diffTool: null, externalCompare: null };
   /** An LCS line diff, like the core's (small files only). */
   const lineDiff = (a: string[], b: string[], o: any) => {
     const key = (l: string) => {
@@ -227,6 +230,7 @@ export function installBrowserMock(scenario: BrowserScenario) {
   let activity: any[] = [];
   let presets: any[] = [];
   let favorites: any[] = [];
+  let settings: any = { editor: null, diffTool: null, externalCompare: null, ...(scenario.settings ?? {}) };
   let syncFavorites: any[] = [];
   let editSessions: any[] = [];
   /** Operations by id, so a held one can be finished later. */
@@ -538,6 +542,10 @@ export function installBrowserMock(scenario: BrowserScenario) {
       settings = a.settings;
       return null;
     },
+    update_settings: (a) => (settings = { ...settings, ...a.patch }),
+    // Each test starts fresh: no last session to restore.
+    session: () => null,
+    save_session: () => null,
 
     // Servers.
     connections: () => [...servers.values()].map(view),
@@ -626,6 +634,7 @@ export function installBrowserMock(scenario: BrowserScenario) {
     activity: () => activity,
     activity_insights: () => ({ days: [], operations: 0, completed: 0, failed: 0, cancelled: 0, files: 0, bytes: 0, busyMs: 0, throughput: null, byKind: [], byPlace: [], largest: [], failures: [] }),
     about_info: () => ({ version: "0.1.0", os: "test", arch: "test" }),
+    third_party_notices: () => "Dual Pal third-party notices\n\nMIT\n\nUsed by:\n  svelte 5.0.0 (npm package)\n",
     latest_release: () => {
       throw { kind: "connection", message: "could not connect: offline" };
     },
@@ -653,6 +662,8 @@ export function installBrowserMock(scenario: BrowserScenario) {
       return !!s;
     },
     upload_edit_session: (a) => updateSession(a.id, { status: "uploaded", error: null }),
+    resolve_edit_conflict: (a) =>
+      updateSession(a.id, a.overwrite ? { status: "uploaded", error: null } : { status: "watching", error: null }),
 
     // Syncs.
     sync_favorites: () => syncFavorites,
@@ -733,12 +744,17 @@ export function installBrowserMock(scenario: BrowserScenario) {
   const connectNow = (a: any) => {
     const s = server(a.id);
     const host = s.connection.endpoint.host ?? s.connection.endpoint.url ?? s.connection.name;
+    if (s.hostKeyChanged && a.trust && a.trust === s.fingerprint) {
+      s.hostKeyChanged = false;
+      s.trusted = true;
+    }
     if (s.hostKeyChanged) {
       throw {
         kind: "hostKeyChanged",
         message: `the host key of ${host} has changed (now ${s.fingerprint}); this could be an attack`,
         host,
         fingerprint: s.fingerprint,
+        previousFingerprint: s.previousFingerprint,
       };
     }
     if (!s.trusted) {

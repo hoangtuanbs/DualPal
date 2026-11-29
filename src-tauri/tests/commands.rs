@@ -39,6 +39,7 @@ fn tested_commands() -> HashSet<&'static str> {
         "open_path",
         "open_terminal",
         "about_info",
+        "third_party_notices",
         "open_url",
         "latest_release",
         "download_upgrade",
@@ -64,9 +65,13 @@ fn tested_commands() -> HashSet<&'static str> {
         "edit_sessions",
         "stop_edit_session",
         "upload_edit_session",
+        "resolve_edit_conflict",
         "preview_path",
         "settings",
         "save_settings",
+        "update_settings",
+        "session",
+        "save_session",
         "secrets_status",
         "protect_secrets",
         "unlock_secrets",
@@ -102,6 +107,10 @@ fn tested_commands() -> HashSet<&'static str> {
         "diff_save",
         "diff_cancel",
         "diff_close",
+        "checksum_calculate",
+        "checksum_verify",
+        "cancel_checksum",
+        "checksum_save",
     ]
     .into_iter()
     .collect()
@@ -420,6 +429,26 @@ fn about_info() {
     assert_eq!(info["os"], std::env::consts::OS);
     assert_eq!(info["arch"], std::env::consts::ARCH);
     assert!(info["version"].is_string());
+}
+
+/// CMD-012 — the About window can show the third-party licenses.
+#[test]
+fn third_party_notices() {
+    let TestApp { app, tmp: _tmp } = app();
+    let text: Value = call(&app, "third_party_notices", json!({})).unwrap();
+    let text = text.as_str().unwrap();
+    assert!(
+        text.starts_with("Dual Pal third-party notices"),
+        "{}",
+        &text[..80]
+    );
+    for crate_name in ["tauri ", "tokio ", "russh "] {
+        assert!(
+            text.contains(&format!("\n  {crate_name}")),
+            "{crate_name} is listed"
+        );
+    }
+    assert!(text.contains("(npm package)"), "UI packages are listed");
 }
 
 /// `DUALPAL_RELEASES_URL` is process-wide: tests that set it take turns.
@@ -841,6 +870,15 @@ fn edit_sessions_and_stop() {
     )
     .unwrap_err();
     assert_eq!(err["kind"], "notFound", "{err}");
+
+    // So does resolving a conflict on one.
+    let err = call::<Value>(
+        &app,
+        "resolve_edit_conflict",
+        json!({ "id": uuid::Uuid::new_v4().to_string(), "overwrite": false }),
+    )
+    .unwrap_err();
+    assert_eq!(err["kind"], "notFound", "{err}");
 }
 
 /// CMD-023 — `preview_path` of a local file returns the same path.
@@ -873,6 +911,54 @@ fn settings_round_trip() {
     let settings: Value = call(&app, "settings", json!({})).unwrap();
     assert_eq!(settings["editor"], "/usr/bin/emacs");
     assert_eq!(settings["diffTool"], "meld {left} {right}");
+}
+
+/// CMD-043 — `update_settings` changes only the fields given and returns all.
+#[test]
+fn update_settings_merges() {
+    let TestApp { app, tmp: _tmp } = app();
+    call_ok(
+        &app,
+        "save_settings",
+        json!({ "settings": { "editor": "/usr/bin/emacs", "diffTool": null } }),
+    );
+    let next: Value = call(
+        &app,
+        "update_settings",
+        json!({ "patch": { "theme": "dark", "keyBindings": { "copy": ["Mod+Shift+C"] } } }),
+    )
+    .unwrap();
+    assert_eq!(next["theme"], "dark");
+    assert_eq!(next["editor"], "/usr/bin/emacs");
+    let settings: Value = call(&app, "settings", json!({})).unwrap();
+    assert_eq!(settings["keyBindings"]["copy"][0], "Mod+Shift+C");
+    assert_eq!(settings["fontSize"], "normal");
+    let err = call::<Value>(
+        &app,
+        "update_settings",
+        json!({ "patch": { "showHidden": 3 } }),
+    )
+    .unwrap_err();
+    assert_eq!(err["kind"], "invalid");
+}
+
+/// CMD-024b — session round trip: none at first, then what was saved, also
+/// after a restart on the same folders; a non-object is refused.
+#[test]
+fn session_round_trip() {
+    let TestApp { app, tmp } = app();
+    let session: Value = call(&app, "session", json!({})).unwrap();
+    assert_eq!(session, Value::Null);
+
+    let saved = json!({ "version": 1, "split": 0.3, "activeSide": 1, "sides": [] });
+    call_ok(&app, "save_session", json!({ "session": saved }));
+    let session: Value = call(&app, "session", json!({})).unwrap();
+    assert_eq!(session, saved);
+
+    assert!(call::<Value>(&app, "save_session", json!({ "session": [1, 2] })).is_err());
+    let file = tmp.path().join("data").join("session.json");
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(on_disk, saved, "session.json is written in the data folder");
 }
 
 /// CMD-025 — `sync_plan` returns a SyncPreview.
@@ -1512,4 +1598,68 @@ fn diff_apply_and_save() {
     .unwrap();
     assert_eq!(state["sides"][1]["dirty"], false);
     assert_eq!(std::fs::read_to_string(&b).unwrap(), "one\ntwo\n");
+}
+
+/// CMD-041 — checksum_calculate hashes files and folders, checksum_save writes
+/// a checksum file that checksum_verify accepts, and cancelling is a no-op.
+#[test]
+fn checksum_calculate_save_and_verify() {
+    let TestApp { app, tmp } = app();
+    let dir = tmp.path().join("c");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.txt"), "abc").unwrap();
+    std::fs::write(dir.join("sub/b.txt"), "").unwrap();
+    let folder = local(&dir.to_string_lossy());
+
+    let entries: Vec<Value> = call(
+        &app,
+        "checksum_calculate",
+        json!({ "folder": folder, "names": ["a.txt", "sub"], "algorithm": "md5", "request": 1 }),
+    )
+    .unwrap();
+    assert_eq!(entries[0]["path"], "a.txt");
+    assert_eq!(entries[0]["hash"], "900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(entries[1]["path"], "sub/b.txt");
+    assert_eq!(entries[1]["hash"], "d41d8cd98f00b204e9800998ecf8427e");
+
+    let saved: Value = call(
+        &app,
+        "checksum_save",
+        json!({ "folder": folder, "fileName": "sums", "algorithm": "md5", "entries": entries, "overwrite": false }),
+    )
+    .unwrap();
+    assert_eq!(
+        saved["path"],
+        dir.join("sums.md5").to_string_lossy().as_ref()
+    );
+    let text = std::fs::read_to_string(dir.join("sums.md5")).unwrap();
+    assert!(
+        text.starts_with("900150983cd24fb0d6963f7d28e17f72  a.txt\n"),
+        "{text}"
+    );
+
+    let report: Value = call(
+        &app,
+        "checksum_verify",
+        json!({ "file": saved, "algorithm": "md5", "request": 2 }),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            report["ok"].as_u64(),
+            report["failed"].as_u64(),
+            report["missing"].as_u64()
+        ),
+        (Some(2), Some(0), Some(0))
+    );
+
+    let again = call::<Value>(
+        &app,
+        "checksum_save",
+        json!({ "folder": folder, "fileName": "sums.md5", "algorithm": "md5", "entries": [], "overwrite": false }),
+    )
+    .unwrap_err();
+    assert_eq!(again["kind"], "alreadyExists");
+
+    call_ok(&app, "cancel_checksum", json!({ "request": 99 }));
 }

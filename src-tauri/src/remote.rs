@@ -320,6 +320,17 @@ pub async fn upload_edit_session(state: State<'_, AppState>, id: Uuid) -> CmdRes
     state.editor.upload_now(id).await
 }
 
+/// Settle a save held because the server copy changed: upload it over the
+/// server's (`overwrite`) or skip it.
+#[tauri::command]
+pub async fn resolve_edit_conflict(
+    state: State<'_, AppState>,
+    id: Uuid,
+    overwrite: bool,
+) -> CmdResult<EditSession> {
+    state.editor.resolve_conflict(id, overwrite).await
+}
+
 #[tauri::command]
 pub fn stop_edit_session(state: State<'_, AppState>, id: Uuid) -> bool {
     state.editor.stop(id)
@@ -379,6 +390,27 @@ pub fn settings(state: State<'_, AppState>) -> Settings {
 #[tauri::command]
 pub fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdResult<()> {
     state.settings.set(settings)
+}
+
+/// Change some settings (a camelCase object of the fields to change) and
+/// return them all. Other fields keep what is saved.
+#[tauri::command]
+pub fn update_settings(
+    state: State<'_, AppState>,
+    patch: serde_json::Value,
+) -> CmdResult<Settings> {
+    state.settings.update(patch)
+}
+
+/// The last session's tabs and layout, or null when there is none to restore.
+#[tauri::command]
+pub fn session(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    state.session.get()
+}
+
+#[tauri::command]
+pub fn save_session(state: State<'_, AppState>, session: serde_json::Value) -> CmdResult<()> {
+    state.session.set(session)
 }
 
 // ---- master password ----------------------------------------------------------
