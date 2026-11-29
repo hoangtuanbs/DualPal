@@ -40,6 +40,7 @@
   import MultiRename from "./lib/MultiRename.svelte";
   import CommandPalette, { type Command } from "./lib/CommandPalette.svelte";
   import FindDialog from "./lib/FindDialog.svelte";
+  import { FindSession } from "./lib/find-session.svelte";
   import ChecksumDialog from "./lib/ChecksumDialog.svelte";
   import VerifyDialog from "./lib/VerifyDialog.svelte";
   import { checksumAlgorithmOf } from "./lib/checksum";
@@ -168,6 +169,10 @@
   let renaming = $state<{ items: Entry[]; folder: Location; others: string[] } | null>(null);
   let showPalette = $state(false);
   let showFind = $state(false);
+  /** The Find dialog's search. It keeps running when the dialog closes, and
+   *  panes showing its results receive new matches as they are found. */
+  const findSession = new FindSession();
+  findSession.onhits = (id, hits) => allPanes().forEach((p) => p.addResults(id, hits));
   /** The Checksums dialog: hash the items of a folder, or verify a checksum file. */
   let checksumJob = $state<{ kind: "calculate"; folder: Location; names: string[] } | { kind: "verify"; file: Location } | null>(null);
   let showInsights = $state(false);
@@ -960,7 +965,7 @@
       { id: "edit", group: "File", title: "Edit in Editor", run: editInEditor },
       { id: "terminal", group: "File", title: "Open Terminal Here", run: openTerminal },
       { id: "compress", group: "File", title: "Compress into ZIP", run: compress },
-      { id: "find", group: "File", title: "Find files by name…", run: () => active.location && (showFind = true) },
+      { id: "find", group: "File", title: "Find files…", run: () => active.location && (showFind = true) },
       { id: "checksums", group: "File", title: "Calculate Checksums…", run: calculateChecksums },
       { id: "verifyChecksums", group: "File", title: "Verify Checksums", run: () => active.current && verifyChecksums(active.current) },
       { id: "trash", group: "File", title: "Move to Trash", run: trash },
@@ -1156,6 +1161,10 @@
   function transfer(type: "copy" | "move") {
     const sources = locationsOf(active);
     if (!sources.length || !other.location) return;
+    if (other.results) {
+      notice = "The other pane shows search results. Go back to a folder there to copy or move into it.";
+      return;
+    }
     enqueue({ type, sources, destination: other.location, conflict: "fail" });
   }
 
@@ -1216,9 +1225,20 @@
     };
   }
 
+  /** Show the Find dialog's matches in the active pane as a flat list. */
+  function feedResults(session: FindSession) {
+    const base = session.base;
+    if (!base) return;
+    const f = session.form;
+    const name = f.name.trim();
+    const label = [name, f.content ? `containing “${f.content}”` : ""].filter(Boolean).join(" ") || "files";
+    showFind = false;
+    active.showResults(base, label, session.hits, session.id);
+  }
+
   function newFolder() {
     const loc = active.location;
-    if (!loc) return;
+    if (!loc || active.results) return;
     dialog = {
       title: "New folder",
       input: "untitled folder",
@@ -1318,6 +1338,9 @@
         : { label: `Open ${files.length} Files`, disabled: !files.length, run: () => openFiles(false) },
       ...(single?.kind === "dir" && active.location
         ? [{ label: "Open in New Tab", icon: "new-tab", run: () => openInNewTab(single) }]
+        : []),
+      ...(single && active.results
+        ? [{ label: "Show in Folder", icon: "folder-open", run: () => active.showInFolder(single) }]
         : []),
       ...(single?.kind === "file"
         ? [{ label: "View", icon: "eye", shortcut: "F3", run: viewFile }]
@@ -1766,6 +1789,7 @@
           onfocus={() => (activeIndex = i)}
           oncontext={openMenu}
           ondrop={dropped}
+          search={findSession}
         />
       {/each}
     </main>
@@ -1872,6 +1896,9 @@
 {#if showFind && active.location}
   <FindDialog
     location={active.location}
+    session={findSession}
+    showHidden={active.showHidden}
+    onfeed={feedResults}
     onclose={() => (showFind = false)}
     onopen={async (hit) => {
       showFind = false;

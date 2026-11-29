@@ -42,6 +42,7 @@ const COVERED_BY: Record<string, string> = {
   "Alt ↓ / Alt ↑, F7 / Shift F7, Alt → / Alt ← (in file compare)": "UI-KEY-045",
   "Ctrl/⌘ Shift L": "UI-KEY-028",
   "Ctrl/⌘ Shift F": "UI-KEY-031",
+  "Ctrl/⌘ Enter (in Find)": "UI-KEY-050",
   "Space on a folder": "UI-KEY-032",
   "Alt Shift Enter": "UI-KEY-033",
   "Ctrl/⌘ F": "UI-KEY-034",
