@@ -105,6 +105,8 @@ export interface Scenario {
   connections: ConnectionView[];
   volumes: Volume[];
   settings: Settings;
+  /** What the `session` command returns: the last session as saved. */
+  session?: unknown;
   activity: ActivityRecord[];
 }
 
@@ -256,6 +258,11 @@ const handlers: Record<string, Handler> = {
     s.scenario.settings = a.settings;
     return null;
   },
+  session: (_a, s) => s.scenario.session ?? null,
+  save_session: (a, s) => {
+    s.scenario.session = a.session;
+    return null;
+  },
   operations: (_a, s) => [...s.operations.values()],
   activity: (_a, s) => s.scenario.activity,
   activity_insights: (_a, s) =>
@@ -275,6 +282,7 @@ const handlers: Record<string, Handler> = {
       failures: [],
     }) as Insights,
   about_info: () => ({ version: "0.1.0", os: "test", arch: "test" }),
+  third_party_notices: () => "Dual Pal third-party notices\n\nMIT\n\nUsed by:\n  svelte 5.0.0 (npm package)\n",
   latest_release: (_a, s) => {
     if (!s.latestRelease) throw { kind: "connection", message: "could not connect: offline" };
     return s.latestRelease;

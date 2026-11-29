@@ -75,6 +75,8 @@ export interface ErrorInfo {
   message: string;
   /** SSH host key or FTPS certificate fingerprint, for `unknownHost` and `hostKeyChanged`. */
   fingerprint?: string;
+  /** The fingerprint recorded before, for `hostKeyChanged`, when it could be read. */
+  previousFingerprint?: string;
 }
 
 export interface Progress {
@@ -478,6 +480,7 @@ export const api = {
   openPath: (location: Location) => invoke<void>("open_path", { location }),
   openTerminal: (location: Location) => invoke<void>("open_terminal", { location }),
   aboutInfo: () => invoke<AboutInfo>("about_info"),
+  thirdPartyNotices: () => invoke<string>("third_party_notices"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   latestRelease: () => invoke<ReleaseInfo>("latest_release"),
   /** Download and verify the installer of release `version`; returns its file name. */
@@ -538,6 +541,9 @@ export const api = {
   resetSecrets: () => invoke<VaultStatus>("reset_secrets"),
   settings: () => invoke<Settings>("settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  /** The last session as it was saved; check it with `parseSession` before use. */
+  session: () => invoke<unknown>("session"),
+  saveSession: (session: object) => invoke<void>("save_session", { session }),
   syncPlan: (left: Location, right: Location, mode: SyncMode, options: CompareOptions) =>
     invoke<SyncPreview>("sync_plan", { left, right, mode, options }),
   cancelCompare: () => invoke<void>("cancel_compare"),

@@ -48,6 +48,7 @@
   import { updates } from "./lib/updates.svelte";
   import { UPDATE_CHECK_DELAY_MS, UPDATE_RECHECK_POLL_MS, activeOperationCount } from "./lib/updates";
   import { SPLIT_DEFAULT, clampSplit, loadSplit, saveSplit, splitAt, splitForKey } from "./lib/split";
+  import { captureSession, parseSession, restoreSides, sessionSaver } from "./lib/session";
 
   const groups = [new PaneGroup(new PaneState()), new PaneGroup(new PaneState())];
   let activeIndex = $state(0);
@@ -186,13 +187,25 @@
       // Auto-sync left running when the window reloaded: show its folders,
       // the source on the left, before the panes are locked.
       const running = await api.liveSyncStatus();
-      const start = running ? [running.from, running.to] : [home, home];
-      await Promise.all(
-        groups.map(async (g, i) => {
-          await g.current.open(start[i]);
-          if (!g.current.location) await g.current.open(home);
-        }),
-      );
+      // The last session's tabs and layout; none, or an unreadable one, starts fresh.
+      const saved = parseSession(await api.session().catch(() => null));
+      if (saved) {
+        if (saved.split !== null) split = saved.split;
+        if (saved.showInspector !== null) showInspector = saved.showInspector;
+        activeIndex = saved.activeSide;
+      }
+      if (running) {
+        const start = [running.from, running.to];
+        await Promise.all(
+          groups.map(async (g, i) => {
+            await g.current.open(start[i]);
+            if (!g.current.location) await g.current.open(home);
+          }),
+        );
+      } else {
+        await restoreSides(groups, saved, home);
+      }
+      sessionReady = true;
       operations = await api.operations();
       activity = await api.activity();
       favorites = await api.favorites();
@@ -210,7 +223,14 @@
     // check is due, so a window left open still hears about one (not in E2E tests).
     const updateTimer = window.__DUALPAL_TEST__ ? undefined : setTimeout(() => updates.checkAutomatically(), UPDATE_CHECK_DELAY_MS);
     const updatePoll = window.__DUALPAL_TEST__ ? undefined : setInterval(() => updates.checkAutomatically(), UPDATE_RECHECK_POLL_MS);
+    // Save what is pending when the window goes away.
+    const flushSession = () => void sessionSaves.flush();
+    window.addEventListener("pagehide", flushSession);
+    window.addEventListener("beforeunload", flushSession);
     return () => {
+      window.removeEventListener("pagehide", flushSession);
+      window.removeEventListener("beforeunload", flushSession);
+      sessionSaves.flush();
       unlisten?.();
       unlistenEdits?.();
       unlistenLive?.();
@@ -219,6 +239,17 @@
       clearInterval(updatePoll);
       PaneState.navigated = null;
     };
+  });
+
+  // ---- last session ---------------------------------------------------------------
+
+  /** Set once the last session is back, so the empty start never overwrites it. */
+  let sessionReady = $state(false);
+  const sessionSaves = sessionSaver((s) => api.saveSession(s));
+  // Save the tabs, their folders and view settings, and the layout as they change.
+  $effect(() => {
+    if (!sessionReady) return;
+    sessionSaves.schedule(captureSession(groups, { split, showInspector, activeSide: activeIndex }));
   });
 
   function onOperationUpdated(info: OperationInfo) {
@@ -403,6 +434,24 @@
               ? `This server's certificate is not signed by an authority your computer trusts, which is normal for routers and NAS boxes. Check that its fingerprint is\n\n${fp}\n\nbefore you continue. Dual Pal will remember it for this server.`
               : `Dual Pal has not connected to this server before. Check that its key fingerprint is ${fp} before you continue. It will be added to ~/.ssh/known_hosts.`,
           confirmLabel: "Trust and connect",
+          onconfirm: () => connectThen(c, after, { ...opts, trust: fp }),
+        };
+      } else if (kind === "hostKeyChanged" && fp) {
+        // Never accepted silently: the user sees both fingerprints and must
+        // choose to replace the recorded one. Cancel leaves it as it was.
+        const prev = (e as { previousFingerprint?: string }).previousFingerprint;
+        const what = c.endpoint.type === "ftp" ? "certificate" : "host key";
+        const where = c.endpoint.type === "ftp" ? "Dual Pal" : "~/.ssh/known_hosts";
+        dialog = {
+          title: `${c.name}'s ${what} has changed`,
+          message:
+            `The server now presents a different ${what} than the one recorded for it. ` +
+            `This happens when the server was reinstalled or its keys were regenerated, but it can also mean someone is intercepting the connection.\n\n` +
+            (prev ? `Recorded:  ${prev}\n` : "") +
+            `Now:  ${fp}\n\n` +
+            `Only continue if you know why it changed, or have checked the new fingerprint with the server's owner. The recorded ${what} in ${where} will be replaced.`,
+          confirmLabel: "Replace key and connect",
+          danger: true,
           onconfirm: () => connectThen(c, after, { ...opts, trust: fp }),
         };
       } else if (kind === "authFailed" && c.endpoint.type === "sftp" && c.endpoint.auth.method !== "agent") {
@@ -846,6 +895,13 @@
       { id: "deselect", group: "Select", title: "Deselect All", run: () => active.selected.clear() },
       { id: "list", group: "View", title: "List View", shortcut: `${MOD}1`, run: () => (active.view = "list") },
       { id: "icons", group: "View", title: "Icon View", shortcut: `${MOD}2`, run: () => (active.view = "icons") },
+      { id: "groupByDate", group: "View", title: active.groupByDate ? "Stop Grouping by Date" : "Group by Date Modified", run: () => active.setGroupByDate(!active.groupByDate) },
+      ...(active.groupByDate
+        ? [
+            { id: "collapseGroups", group: "View", title: "Collapse All Date Groups", run: () => active.toggleAllGroups(true) },
+            { id: "expandGroups", group: "View", title: "Expand All Date Groups", run: () => active.toggleAllGroups(false) },
+          ]
+        : []),
       { id: "hidden", group: "View", title: active.showHidden ? "Hide Hidden Files" : "Show Hidden Files", shortcut: `${MOD}Shift+.`, run: () => (active.showHidden = !active.showHidden) },
       { id: "info", group: "View", title: showInspector ? "Hide Info Panel" : "Show Info Panel", shortcut: `${MOD}I`, run: () => (showInspector = !showInspector) },
       { id: "filter", group: "View", title: "Filter Items by Name", shortcut: `${MOD}F`, run: () => active.openFilter() },
@@ -1165,6 +1221,11 @@
       { label: "Select All", icon: "select", shortcut: `${MOD}A`, run: () => active.visible.forEach((it) => active.selected.add(it.path)) },
       { label: "Select by Name…", shortcut: "+", run: () => selectByPattern(true) },
       {
+        label: active.groupByDate ? "Stop Grouping by Date" : "Group by Date Modified",
+        icon: "calendar",
+        run: () => active.setGroupByDate(!active.groupByDate),
+      },
+      {
         label: active.showHidden ? "Hide Hidden Files" : "Show Hidden Files",
         icon: "eye",
         shortcut: `${MOD}Shift+.`,
@@ -1263,10 +1324,12 @@
     activity = [];
   }
 
-  /** Shift+↑/↓: mark the items the cursor passes over. */
-  function extendSelection(delta: number) {
+  /** Shift+arrows: mark the items the cursor passes over. `rows` moves by
+   *  rows (↑/↓) rather than by items. */
+  function extendSelection(delta: number, rows = false) {
     if (active.current) active.selected.add(active.current.path);
-    active.moveCursor(delta);
+    if (rows) active.moveRow(delta);
+    else active.moveCursor(delta);
     if (active.current) active.selected.add(active.current.path);
   }
 
@@ -1328,13 +1391,13 @@
         activeIndex = 1 - activeIndex;
         return handled();
       case "ArrowDown":
-        if (e.shiftKey) extendSelection(icons ? active.columns : 1);
-        else active.moveCursor(icons ? active.columns : 1);
+        if (e.shiftKey) extendSelection(1, true);
+        else active.moveRow(1);
         return handled();
       case "ArrowUp":
         if (mod) active.up();
-        else if (e.shiftKey) extendSelection(icons ? -active.columns : -1);
-        else active.moveCursor(icons ? -active.columns : -1);
+        else if (e.shiftKey) extendSelection(-1, true);
+        else active.moveRow(-1);
         return handled();
       case "ContextMenu":
         menuFromKeyboard();
@@ -1506,6 +1569,13 @@
       >
       <button aria-pressed={active.view === "icons"} onclick={() => (active.view = "icons")} aria-label="Icon view" title="Icon view (Ctrl/⌘ 2)"
         ><Icon name="grid" /></button
+      >
+      <button
+        aria-pressed={active.groupByDate}
+        onclick={() => active.setGroupByDate(!active.groupByDate)}
+        aria-label="Group by date"
+        data-testid="group-by-date"
+        title={active.groupByDate ? "Stop grouping by date" : "Group by date modified: Today, Yesterday, Last week…"}><Icon name="calendar" /></button
       >
     </div>
     <div class="group" inert={frozen}>
