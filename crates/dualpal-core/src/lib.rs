@@ -41,6 +41,7 @@ pub mod rename;
 pub mod search;
 pub mod session;
 pub mod settings;
+pub mod store_file;
 pub mod sync;
 pub mod terminal;
 pub mod upgrade;
