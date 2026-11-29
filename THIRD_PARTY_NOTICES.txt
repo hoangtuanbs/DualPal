@@ -1,6 +1,6 @@
 Dual Pal third-party notices
 
-Dual Pal includes the 567 third-party components listed below, each
+Dual Pal includes the 568 third-party components listed below, each
 under its own license. Their source code is available from crates.io and
 npmjs.com under the names and versions shown.
 
@@ -1002,6 +1002,7 @@ Apache-2.0
 
 Used by:
   ring 0.17.14 (Rust crate)
+  similar 2.7.0 (Rust crate)
 
                               Apache License
                         Version 2.0, January 2004

@@ -53,8 +53,13 @@ pub async fn read_text(fs: &dyn FileSystem, path: &str, max_bytes: usize) -> Res
 /// renames it over the original, so a failed save never leaves a
 /// half-written file. The original's permission bits are kept.
 pub async fn write_text(fs: &dyn FileSystem, path: &str, text: &str) -> Result<()> {
+    write_bytes(fs, path, text.as_bytes()).await
+}
+
+/// Save bytes over an existing file, like [`write_text`].
+pub async fn write_bytes(fs: &dyn FileSystem, path: &str, bytes: &[u8]) -> Result<()> {
     if fs.stat(path).await?.is_dir() {
         return Err(Error::Invalid(format!("not a file: {path}")));
     }
-    super::write_file_atomic(fs, path, text.as_bytes()).await
+    super::write_file_atomic(fs, path, bytes).await
 }
