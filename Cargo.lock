@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "dualpal"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "dualpal-core",
  "dualpal-testkit",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "dualpal-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1701,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "dualpal-testkit"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "dualpal-core",
