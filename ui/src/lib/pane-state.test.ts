@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { PaneState } from "./pane-state.svelte";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { PaneGroup, PaneState } from "./pane-state.svelte";
+import { archiveListenerCount } from "./archives.svelte";
 import { installMockBackend, tree } from "../../tests/mock-backend";
-import type { Entry, Location } from "./api";
+import { api, type Entry, type Location } from "./api";
 
 const LOC: Location = { fs: "local", path: "/dir" };
 
@@ -390,6 +391,17 @@ describe("UI-UNIT-018 PaneState quick filter", () => {
   });
 });
 
+describe("closing a tab", () => {
+  it("stops the closed pane listening for closed archives", () => {
+    const g = new PaneGroup(new PaneState());
+    const before = archiveListenerCount();
+    g.newTab(new PaneState());
+    expect(archiveListenerCount()).toBe(before + 1);
+    g.closeTab(1);
+    expect(archiveListenerCount()).toBe(before);
+  });
+});
+
 describe("Group by date", () => {
   const day = 24 * 3600 * 1000;
   const now = Date.now();
@@ -484,5 +496,264 @@ describe("Group by date", () => {
     p.view = "list";
     p.moveRow(1);
     expect(p.current?.name).toBe("o0");
+  });
+});
+
+describe("UI-UNIT-017 PaneState back and forward", () => {
+  const at = (path: string): Location => ({ fs: "local", path });
+  /** A mock tree with these folders, so that back and forward can list them. */
+  const folders = (...names: string[]) => tree(Object.fromEntries(names.map((n) => [`${n}/`, ""])));
+
+  it("pushes on every folder change, and a new navigation clears forward", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", folders("/a", "/b", "/c", "/d"));
+    const p = new PaneState();
+    await p.open(at("/a"));
+    await p.open(at("/b"));
+    await p.open(at("/c"));
+
+    await p.back();
+    expect(p.location).toEqual(at("/b"));
+    await p.back();
+    expect(p.location).toEqual(at("/a"));
+    expect(p.canForward).toBe(true);
+
+    await p.forward();
+    expect(p.location).toEqual(at("/b"));
+
+    // Going somewhere new drops what was ahead.
+    await p.open(at("/d"));
+    expect(p.canForward).toBe(false);
+    await p.back();
+    expect(p.location).toEqual(at("/b"));
+  });
+
+  it("opening the folder already shown records nothing", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", folders("/a"));
+    const p = new PaneState();
+    await p.open(at("/a"));
+    await p.open(at("/a"));
+    expect(p.canBack).toBe(false);
+  });
+
+  it("keeps at most 100 folders back", async () => {
+    const mock = installMockBackend();
+    const names = Array.from({ length: 105 }, (_, i) => `/f${i}`);
+    mock.setTree("local", folders(...names));
+    const p = new PaneState();
+    for (const n of names) await p.open(at(n));
+
+    // f0..f104 were visited: the 104 before the current folder are kept, the oldest four dropped.
+    for (let i = 0; i < 100; i++) await p.back();
+    expect(p.location).toEqual(at("/f4"));
+    expect(p.canBack).toBe(false);
+  });
+
+  it("puts the cursor back on the item it left, going back and forward", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", folders("/p", "/p/x", "/p/y", "/p/z"));
+    const p = new PaneState();
+    await p.open(at("/p"));
+    p.cursor = 1; // "y"
+    await p.open(at("/p/y"));
+    p.cursor = 0;
+
+    await p.back();
+    expect(p.location).toEqual(at("/p"));
+    expect(p.current?.name).toBe("y");
+
+    await p.forward();
+    expect(p.location).toEqual(at("/p/y"));
+  });
+
+  it("skips a folder that no longer exists, with a notice", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", folders("/a", "/b", "/c"));
+    const p = new PaneState();
+    await p.open(at("/a"));
+    await p.open(at("/b"));
+    await p.open(at("/c"));
+    mock.setTree("local", folders("/a", "/c")); // /b is gone
+
+    await p.back();
+    expect(p.location).toEqual(at("/a"));
+    expect(p.error).toBeNull();
+    expect(p.notice).toContain("“b”");
+    expect(p.canBack).toBe(false);
+
+    // Forward goes to where the pane was, not to the skipped folder.
+    await p.forward();
+    expect(p.location).toEqual(at("/c"));
+    expect(p.notice).toBeNull();
+  });
+
+  it("skips a folder on a server that is no longer connected", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", folders("/a"));
+    const server: Location = { fs: "conn:box", path: "/srv" };
+    const real = api.listDir;
+    vi.spyOn(api, "listDir").mockImplementation((loc: Location) =>
+      loc.fs === "conn:box" ? Promise.reject({ kind: "unknownFileSystem", message: "unknown file system: conn:box" }) : real(loc),
+    );
+    try {
+      const p = new PaneState();
+      await p.open(server, { entries: [] });
+      await p.open(at("/a"));
+
+      await p.back();
+      expect(p.location).toEqual(at("/a"));
+      expect(p.notice).toContain("“srv”");
+      expect(p.canBack).toBe(false);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("keeps a folder that fails for another reason, and shows that error", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", folders("/a", "/b", "/c"));
+    const real = api.listDir;
+    let denied = false;
+    vi.spyOn(api, "listDir").mockImplementation((loc: Location) =>
+      denied && loc.path === "/b"
+        ? Promise.reject({ kind: "permissionDenied", message: "permission denied: /b" })
+        : real(loc),
+    );
+    try {
+      const p = new PaneState();
+      await p.open(at("/a"));
+      await p.open(at("/b"));
+      await p.open(at("/c"));
+      denied = true;
+
+      await p.back();
+      expect(p.location).toEqual(at("/c"));
+      expect(p.error).toBe("permission denied: /b");
+      expect(p.notice).toBeNull();
+
+      // Once it can be read again, back still goes there.
+      denied = false;
+      await p.back();
+      expect(p.location).toEqual(at("/b"));
+      expect(p.error).toBeNull();
+      await p.back();
+      expect(p.location).toEqual(at("/a"));
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("stops going back when the user opens another folder meanwhile", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", folders("/a", "/b", "/c", "/d"));
+    const real = api.listDir;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let hold = false;
+    vi.spyOn(api, "listDir").mockImplementation(async (loc: Location) => {
+      if (hold && loc.path === "/b") {
+        await held;
+        throw { kind: "notFound", message: "not found: /b" };
+      }
+      return real(loc);
+    });
+    try {
+      const p = new PaneState();
+      await p.open(at("/a"));
+      await p.open(at("/b"));
+      await p.open(at("/c"));
+      hold = true;
+
+      const step = p.back();
+      await p.open(at("/d")); // the user picks a folder while /b is still loading
+      release();
+      await step;
+      expect(p.location).toEqual(at("/d"));
+      expect(p.notice).toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("serializes quick repeats so that each step lands in turn", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", folders("/a", "/b", "/c"));
+    const p = new PaneState();
+    await p.open(at("/a"));
+    await p.open(at("/b"));
+    await p.open(at("/c"));
+
+    await Promise.all([p.back(), p.back()]);
+    expect(p.location).toEqual(at("/a"));
+    expect(p.canBack).toBe(false);
+  });
+});
+
+describe("UI-UNIT-052 PaneState search results", () => {
+  const found = (path: string, kind: "file" | "dir" = "file"): Entry => ({
+    ...file(path.slice(path.lastIndexOf("/") + 1)),
+    path,
+    kind,
+  });
+
+  it("shows matches with their path below the folder searched and leaves with Backspace", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", tree({ "/dir/": "", "/dir/a.txt": "", "/dir/sub/": "", "/dir/sub/b.txt": "x" }));
+    const p = await pane([file("a.txt"), dir("sub")]);
+    p.showResults(LOC, "b", [found("/dir/sub/b.txt"), found("/dir/a.txt")], 7);
+    expect(p.results).toEqual({ base: LOC, label: "b", search: 7 });
+    expect(p.title).toBe("Search: b");
+    expect(p.visible.map((e) => p.displayName(e))).toEqual(["a.txt", "sub/b.txt"]);
+    // Operations use each entry's real location.
+    p.cursor = 1;
+    expect(p.targets.map((e) => ({ fs: p.location!.fs, path: e.path }))).toEqual([{ fs: "local", path: "/dir/sub/b.txt" }]);
+
+    // Later matches of the same search join in; others are ignored.
+    p.addResults(7, [found("/dir/sub/c.txt"), found("/dir/a.txt")]);
+    p.addResults(8, [found("/dir/zzz.txt")]);
+    expect(p.entries.map((e) => e.path)).toEqual(["/dir/sub/b.txt", "/dir/a.txt", "/dir/sub/c.txt"]);
+
+    await p.up();
+    expect(p.results).toBeNull();
+    expect(p.location).toEqual(LOC);
+    expect(p.visible.map((e) => e.name)).toEqual(["sub", "a.txt"]);
+  });
+
+  it("Back returns to where the pane was; opening a folder leaves the results", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", tree({ "/dir/": "", "/dir/sub/": "", "/elsewhere/": "" }));
+    const p = await pane([file("a.txt")], { fs: "local", path: "/elsewhere" });
+    p.showResults(LOC, "x", [found("/dir/sub", "dir")], 1);
+    expect(p.canBack).toBe(true);
+    await p.activate(p.visible[0]);
+    expect(p.results).toBeNull();
+    expect(p.location).toEqual({ fs: "local", path: "/dir/sub" });
+  });
+
+  it("refresh drops matches that are gone and shows hidden matches", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", tree({ "/dir/": "", "/dir/.keep": "x", "/dir/b.txt": "new content" }));
+    const p = await pane([]);
+    expect(p.showHidden).toBe(false);
+    p.showResults(LOC, "x", [found("/dir/.keep"), found("/dir/b.txt"), found("/dir/gone.txt")], 2);
+    p.selected.add("/dir/gone.txt");
+    expect(p.visible).toHaveLength(3);
+    await p.refresh();
+    expect(p.entries.map((e) => e.path)).toEqual(["/dir/.keep", "/dir/b.txt"]);
+    expect(p.entries[1].size).toBe("new content".length);
+    expect(p.selected.size).toBe(0);
+    expect(p.results).not.toBeNull();
+  });
+
+  it("Show in Folder opens the folder holding a match with it under the cursor", async () => {
+    const mock = installMockBackend();
+    mock.setTree("local", tree({ "/dir/": "", "/dir/sub/": "", "/dir/sub/a.txt": "", "/dir/sub/b.txt": "" }));
+    const p = await pane([]);
+    p.showResults(LOC, "b", [found("/dir/sub/b.txt")], 3);
+    await p.showInFolder(p.visible[0]);
+    expect(p.results).toBeNull();
+    expect(p.location).toEqual({ fs: "local", path: "/dir/sub" });
+    expect(p.current?.name).toBe("b.txt");
   });
 });

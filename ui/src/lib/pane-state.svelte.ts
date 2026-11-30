@@ -2,9 +2,22 @@ import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { api, errorKind, errorMessage, type Entry, type FolderSize, type Location } from "./api";
 import { fsNames } from "./fs-names.svelte";
 import { nameFilter } from "./quick-filter";
+import { holdLocation, isArchiveFs, isArchiveName, onArchiveClosed, openArchive, openArchives, releaseArchives } from "./archives.svelte";
 import { DATE_GROUPS, dateBoundaries, dateGroup, firstDayOfWeek, type DateGroupId } from "./date-groups";
 
 export type SortKey = "name" | "size" | "modified";
+
+/** Search results shown in a pane in place of a folder listing. The pane's
+ *  `location` stays the folder that was searched; every entry is a real item
+ *  on that same file system, so its Location is `{ fs: base.fs, path }`. */
+export interface PaneResults {
+  /** The folder searched. */
+  base: Location;
+  /** What was searched for, for the title and the results bar. */
+  label: string;
+  /** The search that produced them, which may still be adding matches. */
+  search: number;
+}
 export type ViewMode = "list" | "icons";
 
 /** A run of entries under one heading. Without grouping there is one
@@ -20,6 +33,26 @@ export interface Section {
 }
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+/** Folders kept in each pane's back list, and in its forward list. */
+export const HISTORY_LIMIT = 100;
+
+/** One step of a pane's history: a folder, and the item the cursor was on in it. */
+export interface NavEntry {
+  loc: Location;
+  focus?: string;
+}
+
+const sameLocation = (a: Location, b: Location | null) => !!b && a.fs === b.fs && a.path === b.path;
+
+/** Errors that mean a folder in the history cannot be opened again, so back
+ *  and forward skip it: it was deleted, or its server is no longer connected. */
+const GONE = new Set(["notFound", "unknownFileSystem"]);
+
+/** Push onto a history list, dropping the oldest step past the limit. */
+function pushStep(stack: NavEntry[], entry: NavEntry) {
+  stack.push(entry);
+  if (stack.length > HISTORY_LIMIT) stack.shift();
+}
 /** Ids of folder size calculations, unique across all panes. */
 let nextSizeRequest = 1;
 
@@ -52,14 +85,22 @@ export class PaneState {
   private sizeRequests = new Map<string, number>();
   /** Changes whenever the listing does, so that late results are dropped. */
   private sizeEpoch = 0;
-  private history = $state<Location[]>([]);
-  private future = $state<Location[]>([]);
+  /** Folders to go back to, most recent last. */
+  private history = $state<NavEntry[]>([]);
+  /** Folders to go forward to, after going back; most recent last. */
+  private future = $state<NavEntry[]>([]);
+  /** Back or forward is queued: steps run one after another. */
+  private travelling: Promise<void> = Promise.resolve();
+  /** Set when back or forward skipped folders that cannot be opened any more. */
+  notice = $state<string | null>(null);
   /** Quick filter text; empty when no filter is set. */
   filter = $state("");
   /** Whether the filter bar is shown. */
   filterOpen = $state(false);
   /** Bumped to move focus into the filter bar, even when it is already open. */
   filterFocus = $state(0);
+  /** Set while the pane shows search results instead of a folder. */
+  results = $state<PaneResults | null>(null);
   /** Group the entries by date modified, like Explorer's "Group by". */
   groupByDate = $state(false);
   /** Groups folded away, by id. Kept across folders, like Explorer. */
@@ -67,17 +108,30 @@ export class PaneState {
   /** When the listing was read: the date groups count from this day. */
   private listedAt = $state(Date.now());
 
+  /** Stops listening for closed archives; called when the tab closes. */
+  private unlistenArchives: () => void;
+
+  constructor() {
+    // A closed archive can no longer be gone back to.
+    this.unlistenArchives = onArchiveClosed((fs) => {
+      this.history = this.history.filter((s) => s.loc.fs !== fs);
+      this.future = this.future.filter((s) => s.loc.fs !== fs);
+    });
+  }
+
   /** Entries shown before the quick filter: hidden files left out, sorted. */
   listed = $derived.by(() => {
-    const list = this.showHidden ? this.entries : this.entries.filter((e) => !e.hidden);
+    // Search results hold what the search was asked to find, hidden or not.
+    const list = this.showHidden || this.results ? this.entries : this.entries.filter((e) => !e.hidden);
     const dir = this.sortAsc ? 1 : -1;
+    const name = (e: Entry) => (this.results ? this.displayName(e) : e.name);
     return [...list].sort((a, b) => {
       // Folders always first.
       if ((a.kind === "dir") !== (b.kind === "dir")) return a.kind === "dir" ? -1 : 1;
       let c = 0;
       if (this.sortKey === "size") c = this.sizeOf(a) - this.sizeOf(b);
       else if (this.sortKey === "modified") c = (a.modifiedMs ?? 0) - (b.modifiedMs ?? 0);
-      return (c || collator.compare(a.name, b.name)) * dir;
+      return (c || collator.compare(name(a), name(b))) * dir;
     });
   });
 
@@ -131,15 +185,19 @@ export class PaneState {
 
   async open(loc: Location, opts: { record?: boolean; focusName?: string; entries?: Entry[] } = {}) {
     this.loading = true;
+    // Another pane leaving this archive meanwhile must not close it.
+    const release = holdLocation(loc);
     try {
       const entries = opts.entries ?? (await api.listDir(loc));
       const from = this.location;
-      if (opts.record !== false && this.location) {
-        this.history.push(this.location);
+      if (opts.record !== false && from && !sameLocation(loc, from)) {
+        pushStep(this.history, { loc: from, focus: this.current?.name });
         this.future = [];
       }
       this.location = loc;
+      this.results = null;
       this.entries = entries;
+      this.notice = null;
       this.listedAt = Date.now();
       this.forgetSizes();
       this.filter = "";
@@ -150,11 +208,69 @@ export class PaneState {
       this.cursor = Math.max(0, idx);
       this.updateSpace();
       PaneState.navigated?.(this, from, loc);
+      // Leaving an archive closes it unless another pane still shows it.
+      if (from && from.fs !== loc.fs && isArchiveFs(from.fs)) releaseArchives();
     } catch (e) {
       this.error = errorMessage(e);
     } finally {
+      release();
       this.loading = false;
     }
+  }
+
+  /** Show search results in this pane: `entries` found below `base` by
+   *  search `search`. Back, Backspace or opening a folder leaves them. */
+  showResults(base: Location, label: string, entries: Entry[], search: number) {
+    if (this.location && !this.results) {
+      pushStep(this.history, { loc: this.location, focus: this.current?.name });
+      this.future = [];
+    }
+    // A copy: `base` may belong to another reactive object (the search).
+    base = { fs: base.fs, path: base.path };
+    this.location = base;
+    this.results = { base, label, search };
+    this.entries = dedupe(entries);
+    this.notice = null;
+    this.listedAt = Date.now();
+    this.forgetSizes();
+    this.filter = "";
+    this.filterOpen = false;
+    this.selected.clear();
+    this.error = null;
+    this.cursor = 0;
+    this.loading = false;
+    this.updateSpace();
+  }
+
+  /** Matches that search `search` found later, when this pane shows its results. */
+  addResults(search: number, entries: Entry[]) {
+    if (this.results?.search !== search || !entries.length) return;
+    const keep = this.current?.path;
+    this.entries = dedupe([...this.entries, ...entries]);
+    const idx = keep ? this.visible.findIndex((e) => e.path === keep) : -1;
+    if (idx >= 0) this.cursor = idx;
+  }
+
+  /** Go back to browsing the folder that was searched. */
+  async leaveResults() {
+    const r = this.results;
+    if (!r) return;
+    await this.open(r.base, { record: false });
+  }
+
+  /** The name to show for `e`: in search results, its path below the folder searched. */
+  displayName(e: Entry): string {
+    const base = this.results?.base.path;
+    if (!base || !e.path.startsWith(base)) return e.name;
+    const rel = e.path.slice(base.length).replace(/^[\\/]+/, "");
+    return rel || e.name;
+  }
+
+  /** Open the folder holding `entry` with it under the cursor (from search results). */
+  async showInFolder(entry: Entry) {
+    if (!this.location) return;
+    const parent = await api.parentLocation({ fs: this.location.fs, path: entry.path }).catch(() => null);
+    if (parent) await this.open(parent, { focusName: entry.name });
   }
 
   /** Size used for sorting: a folder's calculated size when it is known. */
@@ -216,6 +332,7 @@ export class PaneState {
 
   /** A short name for tab titles. */
   get title(): string {
+    if (this.results) return `Search: ${this.results.label}`;
     const path = this.location?.path ?? "";
     const last = path.split(/[\\/]/).filter(Boolean).pop();
     return last ?? (this.location && fsNames[this.location.fs]) ?? path;
@@ -232,6 +349,7 @@ export class PaneState {
 
   /** Reload, keeping the cursor on the same item where possible. */
   async refresh() {
+    if (this.results) return this.refreshResults();
     const here = this.location;
     if (!here) return;
     const keep = this.current?.name;
@@ -255,6 +373,29 @@ export class PaneState {
     for (const e of this.entries) if (marked.has(e.path)) this.selected.add(e.path);
     this.unmarkFiltered();
     const idx = keep ? this.visible.findIndex((e) => e.name === keep) : -1;
+    this.cursor = idx >= 0 ? idx : Math.min(this.cursor, Math.max(0, this.visible.length - 1));
+    this.updateSpace();
+  }
+
+  /** Check the results again: items deleted or moved away drop out, the rest
+   *  show their new size and date. */
+  private async refreshResults() {
+    const r = this.results;
+    if (!r) return;
+    const keep = this.current?.path;
+    const checked = await Promise.all(
+      this.entries.map((e) =>
+        api.stat({ fs: r.base.fs, path: e.path }).then(
+          (fresh) => fresh,
+          (err) => (errorKind(err) === "notFound" ? null : e),
+        ),
+      ),
+    );
+    if (this.results?.search !== r.search || this.results.base.path !== r.base.path) return; // the user went elsewhere meanwhile
+    this.entries = checked.filter((e): e is Entry => e !== null);
+    const paths = new Set(this.entries.map((e) => e.path));
+    for (const p of [...this.selected]) if (!paths.has(p)) this.selected.delete(p);
+    const idx = keep ? this.visible.findIndex((e) => e.path === keep) : -1;
     this.cursor = idx >= 0 ? idx : Math.min(this.cursor, Math.max(0, this.visible.length - 1));
     this.updateSpace();
   }
@@ -353,25 +494,85 @@ export class PaneState {
   }
 
   async up() {
+    if (this.results) return this.leaveResults();
     if (!this.location) return;
     const parent = await api.parentLocation(this.location);
-    if (!parent || parent.path === this.location.path) return;
+    if (!parent) {
+      // The top of an archive: back to the folder holding it, on the archive.
+      const archive = openArchives.get(this.location.fs);
+      if (!archive) return;
+      const holder = await api.parentLocation(archive.source);
+      if (holder) await this.open(holder, { focusName: archive.name });
+      return;
+    }
+    if (parent.path === this.location.path) return;
     const name = this.location.path.split(/[\\/]/).filter(Boolean).pop();
     await this.open(parent, { focusName: name });
   }
 
-  async back() {
-    const prev = this.history.pop();
-    if (!prev || !this.location) return;
-    this.future.push(this.location);
-    await this.open(prev, { record: false });
+  /** Go back to the previous folder. */
+  back(): Promise<void> {
+    return this.step("back");
   }
 
-  async forward() {
-    const next = this.future.pop();
-    if (!next || !this.location) return;
-    this.history.push(this.location);
-    await this.open(next, { record: false });
+  /** Go forward again after going back. */
+  forward(): Promise<void> {
+    return this.step("forward");
+  }
+
+  private step(dir: "back" | "forward"): Promise<void> {
+    this.travelling = this.travelling.then(() => this.walk(dir));
+    return this.travelling;
+  }
+
+  /** Take the next step of the history: open each folder in turn, skipping
+   *  those that are gone for good (deleted, or on a server that is no longer
+   *  connected). Any other failure, such as a denied permission or a dropped
+   *  connection, stops here with its own error and keeps the step, so that it
+   *  can be tried again. */
+  private async walk(dir: "back" | "forward") {
+    const from = dir === "back" ? this.history : this.future;
+    const to = dir === "back" ? this.future : this.history;
+    const here = this.location;
+    if (!here) return;
+    // The cursor where we leave this folder, so that going back again lands on it.
+    const leaving = this.current?.name;
+    const skipped: string[] = [];
+    const report = () => {
+      if (skipped.length > 0) this.notice = `Skipped “${skipped.join("”, “")}”: it is no longer available.`;
+    };
+    while (from.length > 0) {
+      const entry = from[from.length - 1];
+      let entries: Entry[];
+      try {
+        entries = await api.listDir(entry.loc);
+      } catch (e) {
+        // The user went somewhere else meanwhile: that wins, and the history
+        // it replaced is not walked any further.
+        if (this.location !== here) return;
+        if (!GONE.has(errorKind(e) ?? "")) {
+          report();
+          this.error = errorMessage(e);
+          return;
+        }
+        from.pop();
+        skipped.push(this.nameOf(entry.loc));
+        continue;
+      }
+      if (this.location !== here) return;
+      from.pop();
+      await this.open(entry.loc, { record: false, focusName: entry.focus, entries });
+      pushStep(to, { loc: here, focus: leaving });
+      report();
+      return;
+    }
+    report();
+  }
+
+  /** A short name for a folder, for notices. */
+  private nameOf(loc: Location): string {
+    const last = loc.path.split(/[\\/]/).filter(Boolean).pop();
+    return last ?? fsNames[loc.fs] ?? loc.path;
   }
 
   get canBack() {
@@ -388,10 +589,39 @@ export class PaneState {
     if (!this.location) return;
     const loc = { fs: this.location.fs, path: entry.path };
     if (entry.kind === "dir" && !entry.name.toLowerCase().endsWith(".app")) await this.open(loc);
+    else if (entry.kind === "file" && isArchiveName(entry.name)) await this.enterArchive(entry);
     else await api.openFile(loc).catch((e) => (this.error = errorMessage(e)));
   }
 
-  /** A new tab state at the same place with the same view settings. */
+  /** Open an archive file in this pane as a folder. */
+  async enterArchive(entry: Entry) {
+    if (!this.location) return;
+    const source = { fs: this.location.fs, path: entry.path };
+    this.loading = true;
+    try {
+      const archive = await openArchive(source, entry.name);
+      await this.open({ fs: archive.fsId, path: "/" });
+      // It could not be listed: don't keep it open.
+      if (this.location?.fs !== archive.fsId) releaseArchives();
+    } catch (e) {
+      // A cancelled download needs no message.
+      if (errorKind(e) !== "cancelled") this.error = errorMessage(e);
+    } finally {
+      this.loading = false;
+    }
+  }
+
+  /** Inside an archive, which is read-only. */
+  get inArchive(): boolean {
+    return isArchiveFs(this.location?.fs);
+  }
+
+  /** Releases what this pane holds; call when its tab closes. */
+  dispose() {
+    this.forgetSizes();
+    this.unlistenArchives();
+  }
+
   /** A new pane with the same view settings, showing `at` (default: this folder). */
   clone(at: Location | null = this.location): PaneState {
     const p = new PaneState();
@@ -456,6 +686,12 @@ export class PaneState {
   }
 }
 
+/** `entries` without repeated paths, keeping the first of each. */
+function dedupe(entries: Entry[]): Entry[] {
+  const seen = new Set<string>();
+  return entries.filter((e) => !seen.has(e.path) && (seen.add(e.path), true));
+}
+
 /** The tabs of one side of the window. */
 export class PaneGroup {
   tabs = $state<PaneState[]>([]);
@@ -476,9 +712,11 @@ export class PaneGroup {
 
   closeTab(i = this.index) {
     if (this.tabs.length <= 1) return;
-    this.tabs[i].forgetSizes();
+    this.tabs[i].dispose();
+    const closed = this.tabs[i].location;
     this.tabs.splice(i, 1);
     if (this.index >= this.tabs.length || this.index > i) this.index = Math.max(0, this.index - 1);
+    if (isArchiveFs(closed?.fs)) releaseArchives();
   }
 
   cycle(delta: number) {

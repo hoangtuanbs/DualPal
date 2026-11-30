@@ -151,7 +151,7 @@ async function openSaved(pane: PaneState, loc: Location): Promise<boolean> {
 /** Put the saved tabs back on one side. Tabs that cannot be opened (a server
  *  that is not connected, a drive that is gone) are left out; a side left
  *  without tabs shows `fallback`. */
-async function restoreSide(group: PaneGroup, side: SessionSide | undefined, fallback: Location): Promise<void> {
+export async function restoreSide(group: PaneGroup, side: SessionSide | undefined, fallback: Location): Promise<void> {
   const saved = side?.tabs ?? [];
   const panes = saved.map((t) => {
     const p = new PaneState();

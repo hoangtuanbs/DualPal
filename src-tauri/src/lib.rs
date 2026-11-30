@@ -3,10 +3,13 @@
 //! Commands are thin wrappers around the core; operation progress is pushed
 //! to the UI as `operation-updated` events.
 
+mod archive;
 mod commands;
+mod diff;
 mod remote;
 mod tools;
 mod upgrade;
+mod viewer;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,6 +25,7 @@ use dualpal_core::session::SessionStore;
 use dualpal_core::settings::SettingsStore;
 use dualpal_core::sync::{SyncEngine, SyncFavorites};
 use dualpal_core::vault::ProtectedSecrets;
+use dualpal_core::vfs::Archives;
 use dualpal_core::{ActivityLog, CancellationToken, OperationQueue, Registry};
 use tauri::{Emitter, Manager};
 
@@ -63,6 +67,16 @@ pub struct AppState {
     pub folder_size_cancel: Mutex<HashMap<u64, CancellationToken>>,
     /// Name searches that are running, by request id.
     pub find_cancel: Mutex<HashMap<u64, CancellationToken>>,
+    /// Archives open as folders, with their downloads and unpacked tars.
+    pub archives: Archives,
+    /// Archives being opened, by request id.
+    pub archive_cancel: Mutex<HashMap<u64, CancellationToken>>,
+    /// Files open in the viewer (F3), with their page caches.
+    pub viewer: dualpal_core::viewer::Sessions,
+    /// Files open in the built-in compare view.
+    pub diff: dualpal_core::diff::DiffSessions,
+    /// Checksum calculations and verifications that are running, by request id.
+    pub checksum_cancel: Mutex<HashMap<u64, CancellationToken>>,
 }
 
 /// Build the whole application state on `dirs`. The shell calls this with the
@@ -99,11 +113,21 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
             ActivityLog::in_memory(ACTIVITY_CAPACITY)
         }
     };
-    let queue = OperationQueue::new(registry.clone(), Arc::new(activity), MAX_CONCURRENT_OPS);
+    // Unfinished copies and moves from the last run come back paused.
+    let queue = OperationQueue::with_store(
+        registry.clone(),
+        Arc::new(activity),
+        MAX_CONCURRENT_OPS,
+        data_dir.join("queue.json"),
+    );
+    queue.restore();
+    queue.set_bandwidth_limit(settings.get().bandwidth_limit.unwrap_or(0));
     let sync = SyncEngine::new(queue.clone(), Some(data_dir.join("sync-state")));
     let live = LiveSync::new(sync.clone(), queue.clone());
     let sync_favorites = SyncFavorites::open(data_dir.join("syncs.json"));
     let rename_presets = RenamePresets::open(data_dir.join("rename-presets.json"));
+    // Like previews, archive copies are only useful for one run.
+    let archives = Archives::new(registry.clone(), queue.clone(), cache_dir.join("archives"));
 
     Ok(AppState {
         registry,
@@ -123,6 +147,11 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
         compare_cancel: Mutex::new(None),
         folder_size_cancel: Mutex::new(HashMap::new()),
         find_cancel: Mutex::new(HashMap::new()),
+        archives,
+        archive_cancel: Mutex::new(HashMap::new()),
+        viewer: dualpal_core::viewer::Sessions::default(),
+        diff: dualpal_core::diff::DiffSessions::default(),
+        checksum_cancel: Mutex::new(HashMap::new()),
     })
 }
 
@@ -136,6 +165,12 @@ pub fn spawn_event_forwarders<R: tauri::Runtime>(app: &tauri::AppHandle<R>, stat
         loop {
             match rx.recv().await {
                 Ok(info) => {
+                    // Archives closed while an operation used them close now.
+                    if info.status.is_finished() {
+                        if let Some(state) = handle.try_state::<AppState>() {
+                            state.archives.reap();
+                        }
+                    }
                     let _ = handle.emit("operation-updated", info);
                 }
                 Err(RecvError::Lagged(_)) => continue,
@@ -188,6 +223,15 @@ pub const COMMANDS: &[&str] = &[
     "cancel_operation",
     "operations",
     "clear_finished_operations",
+    "pause_operation",
+    "resume_operation",
+    "set_queue_paused",
+    "queue_paused",
+    "set_bandwidth_limit",
+    "set_operation_limit",
+    "failed_items",
+    "retry_failed",
+    "save_failure_report",
     "activity",
     "clear_activity",
     "volumes",
@@ -209,6 +253,10 @@ pub const COMMANDS: &[&str] = &[
     "cancel_folder_size",
     "find_files",
     "cancel_find_files",
+    "checksum_calculate",
+    "checksum_verify",
+    "cancel_checksum",
+    "checksum_save",
     "read_text",
     "write_text",
     "connections",
@@ -225,9 +273,11 @@ pub const COMMANDS: &[&str] = &[
     "edit_sessions",
     "stop_edit_session",
     "upload_edit_session",
+    "resolve_edit_conflict",
     "preview_path",
     "settings",
     "save_settings",
+    "update_settings",
     "session",
     "save_session",
     "secrets_status",
@@ -251,6 +301,23 @@ pub const COMMANDS: &[&str] = &[
     "diff_tools",
     "compare_files",
     "activity_insights",
+    "open_archive",
+    "cancel_open_archive",
+    "close_archive",
+    "viewer_open",
+    "viewer_read",
+    "viewer_search",
+    "viewer_count_lines",
+    "viewer_cancel",
+    "viewer_close",
+    "diff_open",
+    "diff_lines",
+    "diff_set_options",
+    "diff_set_encoding",
+    "diff_apply",
+    "diff_save",
+    "diff_cancel",
+    "diff_close",
 ];
 
 /// The single `generate_handler!` list, shared by the app and the tests.
@@ -268,6 +335,15 @@ macro_rules! all_commands {
             commands::cancel_operation,
             commands::operations,
             commands::clear_finished_operations,
+            commands::pause_operation,
+            commands::resume_operation,
+            commands::set_queue_paused,
+            commands::queue_paused,
+            commands::set_bandwidth_limit,
+            commands::set_operation_limit,
+            commands::failed_items,
+            commands::retry_failed,
+            commands::save_failure_report,
             commands::activity,
             commands::clear_activity,
             commands::volumes,
@@ -289,6 +365,10 @@ macro_rules! all_commands {
             commands::cancel_folder_size,
             commands::find_files,
             commands::cancel_find_files,
+            commands::checksum_calculate,
+            commands::checksum_verify,
+            commands::cancel_checksum,
+            commands::checksum_save,
             commands::read_text,
             commands::write_text,
             remote::connections,
@@ -305,9 +385,11 @@ macro_rules! all_commands {
             remote::edit_sessions,
             remote::stop_edit_session,
             remote::upload_edit_session,
+            remote::resolve_edit_conflict,
             remote::preview_path,
             remote::settings,
             remote::save_settings,
+            remote::update_settings,
             remote::session,
             remote::save_session,
             remote::secrets_status,
@@ -331,6 +413,23 @@ macro_rules! all_commands {
             tools::diff_tools,
             tools::compare_files,
             tools::activity_insights,
+            archive::open_archive,
+            archive::cancel_open_archive,
+            archive::close_archive,
+            viewer::viewer_open,
+            viewer::viewer_read,
+            viewer::viewer_search,
+            viewer::viewer_count_lines,
+            viewer::viewer_cancel,
+            viewer::viewer_close,
+            diff::diff_open,
+            diff::diff_lines,
+            diff::diff_set_options,
+            diff::diff_set_encoding,
+            diff::diff_apply,
+            diff::diff_save,
+            diff::diff_cancel,
+            diff::diff_close,
         ]
     };
 }
@@ -424,6 +523,33 @@ fn linux_webview_workarounds() {
     }
 }
 
+/// Menu id of the app menu's Settings… item; choosing it sends
+/// [`OPEN_SETTINGS_EVENT`] to the window.
+const SETTINGS_MENU_ID: &str = "settings";
+/// Event that opens the Settings screen in the UI.
+pub const OPEN_SETTINGS_EVENT: &str = "open-settings";
+
+/// The standard macOS menu with Settings… (⌘,) after About in the app menu.
+/// Other systems have no app menu; the Settings screen opens from the
+/// keyboard and the command palette there.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn app_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() {
+        let settings = MenuItem::with_id(
+            app,
+            SETTINGS_MENU_ID,
+            "Settings…",
+            true,
+            Some("CmdOrCtrl+,"),
+        )?;
+        let separator = PredefinedMenuItem::separator(app)?;
+        app_menu.insert_items(&[&settings, &separator], 2)?;
+    }
+    Ok(menu)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "linux")]
@@ -431,6 +557,12 @@ pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
     #[cfg(desktop)]
     let builder = desktop_plugins(builder);
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(app_menu).on_menu_event(|app, event| {
+        if event.id().0 == SETTINGS_MENU_ID {
+            let _ = app.emit(OPEN_SETTINGS_EVENT, ());
+        }
+    });
     builder
         .setup(|app| {
             let state = build_state(app_dirs(app)?, secrets_from_env())?;
@@ -445,6 +577,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(all_commands!())
-        .run(tauri::generate_context!())
-        .expect("error while running Dual Pal");
+        .build(tauri::generate_context!())
+        .expect("error while running Dual Pal")
+        .run(|app, event| {
+            // Remove downloaded and unpacked archives.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.archives.close_all();
+                }
+            }
+        });
 }

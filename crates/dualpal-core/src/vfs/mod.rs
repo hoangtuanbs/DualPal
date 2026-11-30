@@ -5,21 +5,28 @@
 //! [`Location`] is a pair of that id and a path inside it, so the UI, the
 //! operation queue and (later) the sync engine can treat all of them alike.
 
+pub mod archive;
 mod davput;
 mod ftp;
 mod local;
 pub mod names;
 pub mod posix;
+pub mod range;
+mod rar;
+mod replace;
 mod s3;
 mod sftp;
 mod text;
 pub mod wsl;
 
+pub use archive::{ArchiveFs, Archives};
 pub use ftp::{FtpFs, FtpParams, FtpSecurity};
 pub use local::LocalFs;
+pub use range::{RangeReader, PAGE_SIZE};
+pub use replace::{part_path, rename_over, write_file_atomic};
 pub use s3::{S3Fs, S3Params, WebDavParams};
 pub use sftp::{parse_ssh_config, ssh_config_hosts, SftpFs, SftpParams, SshConfigHost};
-pub use text::{read_text, write_text, TextFile};
+pub use text::{create_text, read_text, write_bytes, write_text, TextFile};
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -145,6 +152,16 @@ pub trait FileSystem: Send + Sync {
     async fn open_read(&self, path: &str) -> Result<Reader>;
     /// Create or truncate a file for writing.
     async fn open_write(&self, path: &str) -> Result<Writer>;
+    /// Create a new file for writing; [`Error::AlreadyExists`] if one is
+    /// there. Local disks and SFTP check and create in one step, so a file
+    /// made meanwhile by someone else is never written over. Elsewhere it
+    /// checks first, which leaves a short window.
+    async fn open_write_new(&self, path: &str) -> Result<Writer> {
+        if self.exists(path).await? {
+            return Err(Error::AlreadyExists(path.to_string()));
+        }
+        self.open_write(path).await
+    }
     /// Open a file for reading, starting `offset` bytes in.
     async fn open_read_at(&self, path: &str, offset: u64) -> Result<Reader> {
         use tokio::io::AsyncReadExt;
@@ -158,6 +175,28 @@ pub trait FileSystem: Send + Sync {
             )));
         }
         Ok(r)
+    }
+    /// True if [`FileSystem::open_read_at`] starts at the offset without
+    /// reading the bytes before it. Without it, reading the end of a big file
+    /// means streaming everything before it, so callers keep a stream open
+    /// and read on from where it is (see [`RangeReader`]).
+    fn seekable_reads(&self) -> bool {
+        false
+    }
+    /// Read up to `len` bytes starting `offset` bytes in. The result is
+    /// shorter at the end of the file and empty from the end on, so asking
+    /// past the end is not an error.
+    async fn read_range(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let entry = self.stat(path).await?;
+        if entry.is_dir() {
+            return Err(Error::Invalid(format!("not a file: {path}")));
+        }
+        if len == 0 || offset >= entry.size {
+            return Ok(Vec::new());
+        }
+        let want = (entry.size - offset).min(len as u64);
+        let reader = self.open_read_at(path, offset).await?;
+        range::read_up_to(reader, want, path).await
     }
     /// Open an existing file for writing at `offset`, to finish a copy that
     /// was cut off. Bytes past `offset` may be left until they are written over.
@@ -179,6 +218,18 @@ pub trait FileSystem: Send + Sync {
     fn parallel_transfers(&self) -> usize {
         1
     }
+    /// True if reading a file back is cheap enough to check a copy by its
+    /// checksum. Object stores answer false: a copy there is checked by size.
+    fn checksum_reads(&self) -> bool {
+        true
+    }
+
+    /// True if a new file copied here should get the source file's
+    /// permission bits (so a script stays executable). Only backends where
+    /// [`FileSystem::set_mode`] is cheap and meaningful say yes.
+    fn copies_modes(&self) -> bool {
+        false
+    }
     /// Move an item to the system Trash / Recycle Bin.
     async fn trash(&self, path: &str) -> Result<()> {
         Err(Error::Unsupported(format!(
@@ -198,9 +249,20 @@ pub trait FileSystem: Send + Sync {
 }
 
 /// All file systems the app currently knows about, keyed by id.
-#[derive(Default)]
 pub struct Registry {
     map: RwLock<HashMap<String, Arc<dyn FileSystem>>>,
+    /// Bumped on every register and unregister, so that waiting operations
+    /// see a server connect.
+    changes: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            map: RwLock::default(),
+            changes: tokio::sync::watch::channel(0).0,
+        }
+    }
 }
 
 impl Registry {
@@ -217,10 +279,22 @@ impl Registry {
 
     pub fn register(&self, fs: Arc<dyn FileSystem>) {
         self.map.write().unwrap().insert(fs.id().to_string(), fs);
+        self.changes.send_modify(|n| *n += 1);
     }
 
     pub fn unregister(&self, id: &str) -> Option<Arc<dyn FileSystem>> {
-        self.map.write().unwrap().remove(id)
+        let fs = self.map.write().unwrap().remove(id);
+        self.changes.send_modify(|n| *n += 1);
+        fs
+    }
+
+    /// Changes each time a file system is registered or unregistered.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.map.read().unwrap().contains_key(id)
     }
 
     pub fn get(&self, id: &str) -> Result<Arc<dyn FileSystem>> {

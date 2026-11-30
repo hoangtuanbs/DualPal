@@ -4,7 +4,10 @@
   import { formatBytes, formatDate, formatShortDate } from "./format";
   import type { PaneGroup, SortKey } from "./pane-state.svelte";
   import { fsNames } from "./fs-names.svelte";
+  import { archiveCrumbs } from "./archives.svelte";
   import { drag, dragging, fromKeyboard, type DropTarget } from "./drag.svelte";
+  import type { FindSession } from "./find-session.svelte";
+  import { prefs } from "./prefs.svelte";
 
   let {
     group,
@@ -13,6 +16,7 @@
     onfocus,
     oncontext,
     ondrop,
+    search,
   }: {
     group: PaneGroup;
     /** 0 = left pane, 1 = right pane. */
@@ -23,9 +27,17 @@
     oncontext: (x: number, y: number, entry: Entry | null) => void;
     /** Dragged items let go over a folder. */
     ondrop: (items: Entry[], from: Location, target: DropTarget, move: boolean) => void;
+    /** The Find dialog's search, whose results a pane may be showing. */
+    search?: FindSession;
   } = $props();
+
   const pane = $derived(group.current);
   const side = $derived(index === 0 ? "left" : "right");
+  /** The search behind the results shown, while it is the latest one. */
+  const live = $derived(pane.results && search && search.id === pane.results.search ? search : null);
+  /** List view columns turned off in Settings. */
+  const hideSize = $derived(prefs.settings.hiddenColumns?.includes("size") ?? false);
+  const hideDate = $derived(prefs.settings.hiddenColumns?.includes("modified") ?? false);
 
   /** Icon grid cell width incl. gap, in px. */
   const CELL = 112;
@@ -61,29 +73,51 @@
     else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
   });
 
-  const crumbs = $derived.by(() => {
-    const path = pane.location?.path ?? "";
+  type Crumb = { name: string; loc: Location };
+
+  /** Crumbs of a folder path: the root (a server's name), then each folder. */
+  function pathCrumbs(loc: Location): Crumb[] {
+    const path = loc.path;
+    const at = (p: string) => ({ fs: loc.fs, path: p });
     const windows = /^[A-Za-z]:/.test(path) || path.startsWith("\\\\");
     // A server's root shows the server's name.
-    const root = (pane.location && fsNames[pane.location.fs]) || "/";
-    const out: { name: string; path: string }[] = windows ? [] : [{ name: root, path: "/" }];
+    const root = fsNames[loc.fs] || "/";
+    const out: Crumb[] = windows ? [] : [{ name: root, loc: at("/") }];
     let acc = "";
     let parts = path.split(/[\\/]/).filter(Boolean);
     // A network share (\\server\share\, also WSL's \\wsl.localhost\Ubuntu\)
     // is one root crumb named after the share.
     if (path.startsWith("\\\\") && parts.length >= 2) {
       acc = `\\\\${parts[0]}\\${parts[1]}\\`;
-      out.push({ name: parts[1], path: acc });
+      out.push({ name: parts[1], loc: at(acc) });
       parts = parts.slice(2);
     }
     for (const part of parts) {
       if (!windows) acc = `${acc}/${part}`;
       // Drive roots keep their trailing separator ("C:\").
       else acc = acc === "" ? `${part}\\` : `${acc.endsWith("\\") ? acc : acc + "\\"}${part}`;
-      out.push({ name: part, path: acc });
+      out.push({ name: part, loc: at(acc) });
     }
     return out;
-  });
+  }
+
+  /** Inside an archive, the crumbs lead from the folders holding it. */
+  function crumbsFor(loc: Location): Crumb[] {
+    return archiveCrumbs(loc, crumbsFor) ?? pathCrumbs(loc);
+  }
+
+  const crumbs = $derived(pane.location ? crumbsFor(pane.location) : [{ name: "/", loc: { fs: "local", path: "/" } }]);
+
+  /** The mouse's side buttons (4 = back, 5 = forward) go back and forward in
+   *  this pane. The webview's own navigation is stopped on every event. */
+  function sideButton(e: MouseEvent) {
+    if (e.button !== 3 && e.button !== 4) return;
+    e.preventDefault();
+    if (e.type !== "mouseup") return;
+    onfocus();
+    if (e.button === 3) pane.back();
+    else pane.forward();
+  }
 
   // ---- drag and drop ------------------------------------------------------
   // Pointer events rather than HTML drag and drop, which the Windows webview
@@ -275,7 +309,7 @@
       role="option"
       aria-selected={pane.selected.has(entry.path)}
       tabindex="-1"
-      title={entry.modifiedMs != null ? `${entry.name} — modified ${formatDate(entry.modifiedMs)}` : entry.name}
+      title={entry.modifiedMs != null ? `${pane.results ? entry.path : entry.name} — modified ${formatDate(entry.modifiedMs)}` : pane.results ? entry.path : entry.name}
       onclick={(e) => click(e, entry, i)}
       ondblclick={() => pane.activate(entry)}
       onpointerdown={(e) => pointerdown(e, entry, i)}
@@ -283,11 +317,11 @@
     >
       <span class="name">
         <span class="icon" aria-hidden="true">{glyph(entry)}</span>
-        <span class="label">{entry.name}</span>
+        <span class="label">{pane.results ? pane.displayName(entry) : entry.name}</span>
         {#if entry.symlink}<span class="badge" title="Symbolic link">↪</span>{/if}
       </span>
-      <span class="size">{sizeText(entry)}</span>
-      <span class="date">{formatShortDate(entry.modifiedMs)}</span>
+      {#if !hideSize}<span class="size">{sizeText(entry)}</span>{/if}
+      {#if !hideDate}<span class="date">{formatShortDate(entry.modifiedMs)}</span>{/if}
     </div>
   {:else}
     {@const thumb = thumbnailUrl(pane.location, entry)}
@@ -304,7 +338,7 @@
       role="option"
       aria-selected={pane.selected.has(entry.path)}
       tabindex="-1"
-      title={entry.name}
+      title={pane.results ? entry.path : entry.name}
       onclick={(e) => click(e, entry, i)}
       ondblclick={() => pane.activate(entry)}
       onpointerdown={(e) => pointerdown(e, entry, i)}
@@ -326,13 +360,18 @@
 <section
   class="pane"
   class:active
+  class:hide-size={hideSize}
+  class:hide-date={hideDate}
   class:drop-target={drag.target?.pane === index && !drag.target.row}
   data-pane={index}
   data-testid={`pane-${side}`}
   data-fs={pane.location?.fs}
-  data-path={pane.location?.path}
+  data-path={pane.results ? undefined : pane.location?.path}
   data-title={pane.title}
   onclick={onfocus}
+  onmousedown={sideButton}
+  onmouseup={sideButton}
+  onauxclick={sideButton}
 >
   {#if group.tabs.length > 1}
     <div class="tabs" role="tablist">
@@ -350,26 +389,39 @@
   {/if}
   <header>
     <div class="nav">
-      <button title="Back" disabled={!pane.canBack} onclick={() => pane.back()}>‹</button>
-      <button title="Forward" disabled={!pane.canForward} onclick={() => pane.forward()}>›</button>
+      <button title="Back (Alt+←, or the mouse's back button)" aria-label="Back" disabled={!pane.canBack} onclick={() => pane.back()}>‹</button>
+      <button title="Forward (Alt+→, or the mouse's forward button)" aria-label="Forward" disabled={!pane.canForward} onclick={() => pane.forward()}>›</button>
       <button title="Enclosing folder (Backspace)" onclick={() => pane.up()}>↑</button>
     </div>
+    {#if pane.results}
+      <div class="results-bar" data-testid={`pane-${side}-results`} role="status">
+        <span class="results-title" title={pane.results.base.path}>
+          Search results for “{pane.results.label}” in {pane.results.base.path}
+        </span>
+        {#if live?.searching}
+          <span class="spinner" aria-hidden="true"></span>
+          <span class="results-progress">{live.folders.toLocaleString()} folders{live.files ? `, ${live.files.toLocaleString()} files` : ""}</span>
+          <button class="results-action" onclick={() => live?.stop()}>Stop</button>
+        {/if}
+        <button class="results-action" title="Back to the folder (Backspace)" aria-label="Close search results" onclick={() => pane.leaveResults()}>×</button>
+      </div>
+    {:else}
     <nav class="crumbs" aria-label="Path" data-testid={`pane-${side}-crumbs`} bind:this={crumbsEl}>
-      {#each crumbs as c, i (c.path)}
+      {#each crumbs as c, i (`${c.loc.fs}:${c.loc.path}`)}
         {#if i > 0}<span class="sep">›</span>{/if}
-        <button
-          class="crumb"
-          onclick={() => pane.location && pane.open({ fs: pane.location.fs, path: c.path })}>{c.name}</button
+        <button class="crumb" class:archive={i > 0 && c.loc.path === "/" && c.loc.fs !== crumbs[i - 1].loc.fs}
+          onclick={() => pane.open(c.loc)}>{c.name}</button
         >
       {/each}
     </nav>
+    {/if}
   </header>
 
   {#if pane.view === "list"}
     <div class="columns">
       <button class="name" onclick={() => pane.setSort("name")}>Name {sortMark("name")}</button>
-      <button class="size" onclick={() => pane.setSort("size")}>Size {sortMark("size")}</button>
-      <button class="date" onclick={() => pane.setSort("modified")}>Date Modified {sortMark("modified")}</button>
+      {#if !hideSize}<button class="size" onclick={() => pane.setSort("size")}>Size {sortMark("size")}</button>{/if}
+      {#if !hideDate}<button class="date" onclick={() => pane.setSort("modified")}>Date Modified {sortMark("modified")}</button>{/if}
     </div>
   {/if}
 
@@ -405,10 +457,13 @@
       oncontext(e.clientX, e.clientY, null);
     }}
   >
+    {#if pane.notice}
+      <p class="message notice" data-testid={`pane-${side}-notice`}>{pane.notice}</p>
+    {/if}
     {#if pane.error}
       <p class="message error" data-testid={`pane-${side}-error`}>{pane.error}</p>
-    {:else if pane.filtered.length === 0 && !pane.loading}
-      <p class="message">{pane.filter ? "No items match the filter." : "This folder is empty."}</p>
+    {:else if !pane.notice && pane.filtered.length === 0 && !pane.loading}
+      <p class="message">{pane.filter ? "No items match the filter." : pane.results ? (live?.searching ? "Searching…" : "No matches.") : "This folder is empty."}</p>
     {/if}
     {#each pane.sections as section (section.id)}
       {#if section.label}
@@ -478,6 +533,47 @@
     border-radius: 6px;
     font-size: 15px;
   }
+  .results-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .results-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+    color: var(--text);
+    font-weight: 500;
+  }
+  .results-progress {
+    white-space: nowrap;
+  }
+  .results-action {
+    padding: 1px 6px;
+    border-radius: 5px;
+    color: var(--accent);
+    white-space: nowrap;
+  }
+  .spinner {
+    width: 9px;
+    height: 9px;
+    flex-shrink: 0;
+    border: 2px solid var(--border);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
   .crumbs {
     display: flex;
     align-items: center;
@@ -496,6 +592,10 @@
     border-radius: 4px;
     color: var(--text);
     font-weight: 500;
+  }
+  /* The archive a pane is inside. */
+  .crumb.archive {
+    color: var(--accent);
   }
   .sep {
     color: var(--muted);
@@ -576,6 +676,18 @@
     color: var(--muted);
     font-weight: 600;
   }
+  .hide-size .columns,
+  .hide-size .row {
+    grid-template-columns: minmax(0, 1fr) 170px;
+  }
+  .hide-date .columns,
+  .hide-date .row {
+    grid-template-columns: minmax(0, 1fr) 90px;
+  }
+  .hide-size.hide-date .columns,
+  .hide-size.hide-date .row {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .columns .size,
   .row .size {
     text-align: right;
@@ -586,11 +698,23 @@
     .row {
       grid-template-columns: minmax(0, 1fr) 72px 120px;
     }
+    .hide-size .columns,
+    .hide-size .row {
+      grid-template-columns: minmax(0, 1fr) 120px;
+    }
+    .hide-date .columns,
+    .hide-date .row {
+      grid-template-columns: minmax(0, 1fr) 72px;
+    }
   }
   @container (max-width: 430px) {
     .columns,
     .row {
       grid-template-columns: minmax(0, 1fr) 72px;
+    }
+    .hide-size .columns,
+    .hide-size .row {
+      grid-template-columns: minmax(0, 1fr);
     }
     .columns .date,
     .row .date {
@@ -604,7 +728,7 @@
     outline: none;
   }
   .row {
-    height: 26px;
+    height: var(--row-height);
     align-items: center;
     cursor: default;
     user-select: none;
@@ -670,6 +794,9 @@
   }
   .message.error {
     color: var(--danger);
+  }
+  .message.notice {
+    color: var(--muted);
   }
   .tabs {
     display: flex;

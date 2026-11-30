@@ -211,6 +211,8 @@ pub async fn connect(
         }
     }
     state.registry.register(c.fs.clone());
+    // Restored operations waiting for this server can now be resumed.
+    state.queue.refresh_waiting();
     state
         .start_paths
         .lock()
@@ -226,6 +228,7 @@ async fn disconnect_fs(state: &AppState, fs_id: &str) {
     state.editor.stop_all_on(fs_id);
     // The session closes once running operations drop their handle to it.
     state.registry.unregister(fs_id);
+    state.queue.refresh_waiting();
     state.start_paths.lock().unwrap().remove(fs_id);
 }
 
@@ -320,6 +323,17 @@ pub async fn upload_edit_session(state: State<'_, AppState>, id: Uuid) -> CmdRes
     state.editor.upload_now(id).await
 }
 
+/// Settle a save held because the server copy changed: upload it over the
+/// server's (`overwrite`) or skip it.
+#[tauri::command]
+pub async fn resolve_edit_conflict(
+    state: State<'_, AppState>,
+    id: Uuid,
+    overwrite: bool,
+) -> CmdResult<EditSession> {
+    state.editor.resolve_conflict(id, overwrite).await
+}
+
 #[tauri::command]
 pub fn stop_edit_session(state: State<'_, AppState>, id: Uuid) -> bool {
     state.editor.stop(id)
@@ -379,6 +393,16 @@ pub fn settings(state: State<'_, AppState>) -> Settings {
 #[tauri::command]
 pub fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdResult<()> {
     state.settings.set(settings)
+}
+
+/// Change some settings (a camelCase object of the fields to change) and
+/// return them all. Other fields keep what is saved.
+#[tauri::command]
+pub fn update_settings(
+    state: State<'_, AppState>,
+    patch: serde_json::Value,
+) -> CmdResult<Settings> {
+    state.settings.update(patch)
 }
 
 /// The last session's tabs and layout, or null when there is none to restore.

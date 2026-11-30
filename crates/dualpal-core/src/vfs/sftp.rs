@@ -750,6 +750,10 @@ impl FileSystem for SftpFs {
         Ok(Box::new(f))
     }
 
+    fn seekable_reads(&self) -> bool {
+        true
+    }
+
     fn resumable_writes(&self) -> bool {
         true
     }
@@ -772,6 +776,10 @@ impl FileSystem for SftpFs {
         4
     }
 
+    fn copies_modes(&self) -> bool {
+        true
+    }
+
     async fn open_write(&self, path: &str) -> Result<Writer> {
         let live = self.sftp().await?;
         let f = live
@@ -783,6 +791,25 @@ impl FileSystem for SftpFs {
             .await
             .map_err(|e| map_err(path, e))?;
         Ok(Box::new(f))
+    }
+
+    async fn open_write_new(&self, path: &str) -> Result<Writer> {
+        let live = self.sftp().await?;
+        let opened = live
+            .sftp
+            .open_with_flags(
+                path,
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            )
+            .await;
+        match opened {
+            Ok(f) => Ok(Box::new(f)),
+            // SFTP v3 reports an existing file as a plain failure.
+            Err(e) => match self.exists(path).await {
+                Ok(true) => Err(Error::AlreadyExists(path.to_string())),
+                _ => Err(map_err(path, e)),
+            },
+        }
     }
 
     async fn set_mode(&self, path: &str, mode: u32) -> Result<()> {

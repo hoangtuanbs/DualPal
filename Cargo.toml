@@ -33,8 +33,14 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-native-certs = "0.8"
 sha2 = "0.10"
+md-5 = "0.10"
+sha1 = "0.10"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 bytes = "1"
+memchr = "2"
+# Line diffs for the file compare view.
+similar = { version = "2", default-features = false }
 opendal = { version = "0.55", features = ["services-s3", "services-webdav"] }
 # The optional master password: Argon2id stretches it into an AES-256-GCM key
 # that encrypts the saved connection secrets.
@@ -42,6 +48,17 @@ argon2 = "0.6"
 aes-gcm = "0.11"
 base64 = "0.22"
 getrandom = "0.3"
+# Archive browsing (read-only): pure-Rust readers for zip, tar (gz, bz2, xz, zst) and 7z.
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "bzip2", "lzma", "xz"] }
+tar = { version = "0.4", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+sevenz-rust2 = { version = "0.25", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }
+ruzstd = "0.9"
+# RAR (read only): the official UnRAR C++ source, under the UnRAR license
+# (free to ship; forbids using it to make a RAR compressor).
+unrar_sys = "0.5"
 zeroize = "1"
 # Linux: the Secret Service (GNOME Keyring, KWallet) keeps passwords across
 # logins; the kernel keyring alone forgets them at logout.

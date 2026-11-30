@@ -38,21 +38,99 @@ export interface FolderSize {
   skipped: number;
 }
 
-/** Name matches below a folder, from `find_files`. */
+/** Where a text search matched in a file: the first matching line. */
+export interface Snippet {
+  /** Line number, from 1. */
+  line: number;
+  text: string;
+}
+
+/** A match of `find_files`: the entry, and for a text search, the line that matched. */
+export interface SearchHit extends Entry {
+  snippet?: Snippet | null;
+}
+
+/** What `find_files` looks for besides the name (see the core's SearchCriteria). */
+export interface SearchCriteria {
+  nameRegex?: boolean;
+  /** Text inside files; empty searches names only. */
+  content?: string;
+  contentRegex?: boolean;
+  ignoreCase?: boolean;
+  includeBinary?: boolean;
+  minSize?: number | null;
+  maxSize?: number | null;
+  newerThanMs?: number | null;
+  olderThanMs?: number | null;
+  kind?: "any" | "files" | "folders";
+  includeHidden?: boolean;
+}
+
+/** Matches below a folder, from `find_files`. */
 export interface SearchResult {
-  hits: Entry[];
+  hits: SearchHit[];
   /** The result cap was reached, so more matches may exist. */
   truncated: boolean;
   /** Subfolders that could not be read and are not searched. */
   skipped: number;
+  /** Files whose text was searched. */
+  filesRead?: number;
+  /** Files that could not be read for a text search. */
+  filesSkipped?: number;
+  /** Server files too large to search for text. */
+  tooLarge?: number;
+  /** Files left out of a text search because they look binary. */
+  binary?: number;
 }
 
 /** Matches found so far by search `request` (`find-files-progress`). */
 export interface FindProgress {
   request: number;
-  hits: Entry[];
+  hits: SearchHit[];
   /** Folders read so far. */
   folders: number;
+  /** Files whose text was read so far. */
+  files?: number;
+}
+
+/** Hash algorithms of the Checksums dialog; the names match the Rust enum. */
+export type ChecksumAlgorithm = "md5" | "sha1" | "sha256" | "xxh128";
+
+/** One file in a checksum calculation. Exactly one of `hash` and `error` is set. */
+export interface ChecksumEntry {
+  /** Path relative to the folder, with "/" between the parts. */
+  path: string;
+  hash: string | null;
+  error: string | null;
+}
+
+/** Progress of a running checksum calculation or verification (`checksum-progress`). */
+export interface ChecksumProgress {
+  request: number;
+  filesDone: number;
+  filesTotal: number;
+  bytesDone: number;
+  /** Bytes to read in all; zero when unknown (verification). */
+  bytesTotal: number;
+  current: string;
+}
+
+export type VerifyStatus = "ok" | "failed" | "missing";
+
+/** One line of a checksum file, checked. */
+export interface VerifyEntry {
+  path: string;
+  status: VerifyStatus;
+  expected: string;
+  actual: string | null;
+  error: string | null;
+}
+
+export interface VerifyReport {
+  entries: VerifyEntry[];
+  ok: number;
+  failed: number;
+  missing: number;
 }
 
 export type ConflictPolicy = "fail" | "skip" | "overwrite";
@@ -66,9 +144,32 @@ export type Operation =
   | { type: "setMode"; location: Location; mode: number }
   | { type: "createDir"; location: Location }
   | { type: "rename"; location: Location; newName: string }
-  | { type: "batchRename"; items: { location: Location; newName: string }[] };
+  | { type: "batchRename"; items: { location: Location; newName: string }[] }
+  | {
+      type: "copyItems";
+      items: { source: Location; target: Location }[];
+      isMove?: boolean;
+      conflict?: ConflictPolicy;
+    };
 
-export type OperationStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+export type OperationStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
+
+/** Per-operation choices for copies and moves. */
+export interface TransferOptions {
+  /** Don't stop on errors: skip failed items and list them at the end. */
+  keepGoing?: boolean;
+  /** Check each copied file against its source. */
+  verify?: boolean;
+  /** Bytes per second; null or missing = the global limit, 0 = none. */
+  limit?: number | null;
+}
+
+/** An item a copy or move skipped because it failed. */
+export interface FailedItem {
+  source: Location;
+  target: Location;
+  error: ErrorInfo;
+}
 
 export interface ErrorInfo {
   kind: string;
@@ -99,6 +200,13 @@ export interface OperationInfo {
   startedMs: number | null;
   finishedMs: number | null;
   places: string[];
+  options?: TransferOptions;
+  /** Items skipped because they failed (with keepGoing). */
+  failed?: number;
+  /** Id of a server that is not connected and that this operation waits for. */
+  waitingFor?: string | null;
+  /** Kept from the last run of the app: waits for Resume or Discard. */
+  restored?: boolean;
 }
 
 export interface ActivityRecord {
@@ -208,7 +316,7 @@ export interface SshConfigHost {
   identityFile: string | null;
 }
 
-export type EditStatus = "watching" | "uploading" | "uploaded" | "failed" | "stopped";
+export type EditStatus = "watching" | "uploading" | "uploaded" | "failed" | "conflict" | "stopped";
 
 export interface EditSession {
   id: string;
@@ -223,12 +331,44 @@ export interface EditSession {
 export interface Settings {
   editor: string | null;
   diffTool: string | null;
+  /** true: Compare Files opens the external compare app instead of the built-in view. */
+  externalCompare?: boolean | null;
   /** Milliseconds since the epoch of the last update check. */
   lastUpdateCheck?: number | null;
   /** false turns off the automatic check for a new release. Empty means on. */
   updateChecks?: boolean | null;
   /** A release the person chose to skip; the automatic check stays quiet about it. */
   skippedVersion?: string | null;
+  /** Global bandwidth limit for copies, bytes per second. Empty or 0 = none. */
+  bandwidthLimit?: number | null;
+  /** New copies and moves check each file after writing it. */
+  verifyCopies?: boolean | null;
+  /** New copies and moves don't stop on errors. */
+  keepGoing?: boolean | null;
+  // The Settings screen. All optional: an older backend or file leaves them out.
+  theme?: Theme;
+  fontSize?: FontSize;
+  density?: Density;
+  /** New panes and tabs show hidden files. */
+  showHidden?: boolean;
+  /** List view columns turned off, e.g. "size" or "modified". */
+  hiddenColumns?: string[];
+  /** What the left and right panes open at start. */
+  paneStart?: PaneStart[];
+  /** The local folder each pane last showed. */
+  lastFolders?: (string | null)[];
+  /** Shortcuts changed from the defaults: command id → key combinations. */
+  keyBindings?: Record<string, string[]>;
+}
+
+export type Theme = "system" | "light" | "dark";
+export type FontSize = "small" | "normal" | "large";
+export type Density = "normal" | "compact";
+export type StartMode = "home" | "last" | "folder";
+
+export interface PaneStart {
+  mode: StartMode;
+  folder?: string | null;
 }
 
 /** The newest published release on GitHub. */
@@ -321,7 +461,8 @@ export type SyncReason =
   | "targetChanged"
   | "conflict"
   | "changedAndDeleted"
-  | "kindMismatch";
+  | "kindMismatch"
+  | "caseConflict";
 
 export interface Totals {
   files: number;
@@ -428,6 +569,24 @@ export interface Insights {
   failures: ActivityRecord[];
 }
 
+/** An archive opened as a folder, from `open_archive`. */
+export interface OpenedArchive {
+  /** File system id of the archive's contents, e.g. "archive:…". */
+  fsId: string;
+  /** The archive's file name. */
+  name: string;
+  /** Where the archive file is. */
+  source: Location;
+}
+
+/** Progress of `open_archive` `request`: downloading it from a server, or unpacking a compressed tar. */
+export interface ArchiveProgress {
+  request: number;
+  phase: "download" | "unpack";
+  done: number;
+  total: number;
+}
+
 /** Whether a master password protects the saved server passwords. */
 export interface VaultStatus {
   protected: boolean;
@@ -464,8 +623,21 @@ export const api = {
   homeLocation: () => invoke<Location>("home_location"),
   listDir: (location: Location) => invoke<Entry[]>("list_dir", { location }),
   parentLocation: (location: Location) => invoke<Location | null>("parent_location", { location }),
-  enqueue: (operation: Operation) => invoke<string>("enqueue_operation", { operation }),
+  enqueue: (operation: Operation, options?: TransferOptions) =>
+    invoke<string>("enqueue_operation", { operation, options: options ?? null }),
   cancel: (id: string) => invoke<boolean>("cancel_operation", { id }),
+  pauseOperation: (id: string) => invoke<boolean>("pause_operation", { id }),
+  resumeOperation: (id: string) => invoke<boolean>("resume_operation", { id }),
+  setQueuePaused: (paused: boolean) => invoke<void>("set_queue_paused", { paused }),
+  queuePaused: () => invoke<boolean>("queue_paused"),
+  setBandwidthLimit: (bytesPerSec: number) => invoke<void>("set_bandwidth_limit", { bytesPerSec }),
+  setOperationLimit: (id: string, bytesPerSec: number | null) =>
+    invoke<boolean>("set_operation_limit", { id, bytesPerSec }),
+  failedItems: (id: string) => invoke<FailedItem[]>("failed_items", { id }),
+  retryFailed: (id: string, conflict?: ConflictPolicy) =>
+    invoke<string>("retry_failed", { id, conflict: conflict ?? null }),
+  saveFailureReport: (id: string, location: Location) =>
+    invoke<void>("save_failure_report", { id, location }),
   operations: () => invoke<OperationInfo[]>("operations"),
   clearFinished: () => invoke<void>("clear_finished_operations"),
   activity: () => invoke<ActivityRecord[]>("activity"),
@@ -492,10 +664,21 @@ export const api = {
   /** Size of a folder. `request` names the calculation for `cancelFolderSize`. */
   folderSize: (location: Location, request: number) => invoke<FolderSize>("folder_size", { location, request }),
   cancelFolderSize: (request: number) => invoke<void>("cancel_folder_size", { request }),
-  /** Search names below `location`. `request` names the search for `cancelFindFiles`. */
-  findFiles: (location: Location, query: string, request: number) =>
-    invoke<SearchResult>("find_files", { location, query, request }),
+  /** Search below `location` for names matching `query` (and `criteria`, when
+   *  given). `request` names the search for `cancelFindFiles`. */
+  findFiles: (location: Location, query: string, request: number, criteria?: SearchCriteria) =>
+    invoke<SearchResult>("find_files", criteria ? { location, query, criteria, request } : { location, query, request }),
   cancelFindFiles: (request: number) => invoke<void>("cancel_find_files", { request }),
+  /** Hash `names` (items in `folder`) with `algorithm`. `request` names the run for `cancelChecksum`. */
+  checksumCalculate: (folder: Location, names: string[], algorithm: ChecksumAlgorithm, request: number) =>
+    invoke<ChecksumEntry[]>("checksum_calculate", { folder, names, algorithm, request }),
+  /** Check the files listed in the checksum file `file`. */
+  checksumVerify: (file: Location, algorithm: ChecksumAlgorithm, request: number) =>
+    invoke<VerifyReport>("checksum_verify", { file, algorithm, request }),
+  cancelChecksum: (request: number) => invoke<void>("cancel_checksum", { request }),
+  /** Write `entries` as a checksum file named `fileName` in `folder`. Returns the new file. */
+  checksumSave: (folder: Location, fileName: string, algorithm: ChecksumAlgorithm, entries: ChecksumEntry[], overwrite: boolean) =>
+    invoke<Location>("checksum_save", { folder, fileName, algorithm, entries, overwrite }),
   readText: (location: Location, maxBytes: number) => invoke<TextFile>("read_text", { location, maxBytes }),
   writeText: (location: Location, text: string) => invoke<void>("write_text", { location, text }),
   connections: () => invoke<ConnectionView[]>("connections"),
@@ -523,6 +706,9 @@ export const api = {
   editSessions: () => invoke<EditSession[]>("edit_sessions"),
   stopEditSession: (id: string) => invoke<boolean>("stop_edit_session", { id }),
   uploadEditSession: (id: string) => invoke<EditSession>("upload_edit_session", { id }),
+  /** A save held because the server copy changed: overwrite the server copy, or skip this save. */
+  resolveEditConflict: (id: string, overwrite: boolean) =>
+    invoke<EditSession>("resolve_edit_conflict", { id, overwrite }),
   previewPath: (location: Location) => invoke<string>("preview_path", { location }),
   secretsStatus: () => invoke<VaultStatus>("secrets_status"),
   /** Set a master password; saved passwords move from the system store into an encrypted vault. */
@@ -537,6 +723,10 @@ export const api = {
   resetSecrets: () => invoke<VaultStatus>("reset_secrets"),
   settings: () => invoke<Settings>("settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
+  /** Change only the given settings; returns them all. */
+  updateSettings: (patch: Partial<Settings>) => invoke<Settings>("update_settings", { patch }),
+  /** Settings… chosen in the macOS app menu. */
+  onOpenSettings: (cb: () => void): Promise<UnlistenFn> => listen("open-settings", () => cb()),
   /** The last session as it was saved; check it with `parseSession` before use. */
   session: () => invoke<unknown>("session"),
   saveSession: (session: object) => invoke<void>("save_session", { session }),
@@ -551,6 +741,9 @@ export const api = {
   /** Matches of a running `findFiles` search, as they are found. */
   onFindProgress: (cb: (p: FindProgress) => void): Promise<UnlistenFn> =>
     listen<FindProgress>("find-files-progress", (e) => cb(e.payload)),
+  /** Progress of a running checksum calculation or verification. */
+  onChecksumProgress: (cb: (p: ChecksumProgress) => void): Promise<UnlistenFn> =>
+    listen<ChecksumProgress>("checksum-progress", (e) => cb(e.payload)),
   onCompareProgress: (cb: (p: { folders: number; current: string }) => void): Promise<UnlistenFn> =>
     listen<{ folders: number; current: string }>("compare-progress", (e) => cb(e.payload)),
   renamePreview: (rules: RenameRule[], inputs: RenameInput[], others: string[]) =>
@@ -571,6 +764,13 @@ export const api = {
     listen<LiveStatus | null>("live-sync-updated", (e) => cb(e.payload)),
   onEditSessionUpdated: (cb: (s: EditSession) => void): Promise<UnlistenFn> =>
     listen<EditSession>("edit-session-updated", (e) => cb(e.payload)),
+  /** Open an archive as a read-only folder. `request` names it for `cancelOpenArchive`. */
+  openArchive: (location: Location, request: number) => invoke<OpenedArchive>("open_archive", { location, request }),
+  cancelOpenArchive: (request: number) => invoke<void>("cancel_open_archive", { request }),
+  /** Close an archive the panes no longer show (once no operation uses it). */
+  closeArchive: (fsId: string) => invoke<void>("close_archive", { fsId }),
+  onArchiveProgress: (cb: (p: ArchiveProgress) => void): Promise<UnlistenFn> =>
+    listen<ArchiveProgress>("archive-progress", (e) => cb(e.payload)),
   onOperationUpdated: (cb: (info: OperationInfo) => void): Promise<UnlistenFn> =>
     listen<OperationInfo>("operation-updated", (e) => cb(e.payload)),
 };
