@@ -60,7 +60,7 @@
   import { prefs } from "./lib/prefs.svelte";
   import { FIELD_COMMANDS, formatKeys, lookup, worksInFields } from "./lib/keymap";
   import { historyKey } from "./lib/history-keys";
-  import { captureSession, parseSession, restoreSide, sessionSaver } from "./lib/session";
+  import { RestoredArchives, captureSession, parseSession, restoreSide, sessionSaver } from "./lib/session";
 
   const groups = [new PaneGroup(new PaneState()), new PaneGroup(new PaneState())];
   let activeIndex = $state(0);
@@ -239,6 +239,7 @@
         if (saved.showInspector !== null) showInspector = saved.showInspector;
         activeIndex = saved.activeSide;
       }
+      const restoredArchives = new RestoredArchives();
       await Promise.all(
         groups.map(async (g, i) => {
           // A running auto-sync, or a start folder chosen in Settings, wins
@@ -248,10 +249,11 @@
             await g.current.open(start);
             if (!g.current.location) await g.current.open(home);
           } else {
-            await restoreSide(g, saved?.sides[i], home);
+            await restoreSide(g, saved?.sides[i], home, restoredArchives);
           }
         }),
       );
+      await restoredArchives.release(groups);
       sessionReady = true;
       operations = await api.operations();
       loadQueueControls().catch(() => {});

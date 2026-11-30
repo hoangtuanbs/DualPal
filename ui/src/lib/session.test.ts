@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { installMockBackend } from "../../tests/mock-backend";
+import { defaultScenario, installMockBackend, tree, type MockHandle } from "../../tests/mock-backend";
+import { openArchives, setShownLocations } from "./archives.svelte";
 import { PaneGroup, PaneState } from "./pane-state.svelte";
 import {
   MAX_TABS,
   SESSION_VERSION,
   captureSession,
   parseSession,
+  ARCHIVE_FS,
+  RestoredArchives,
   restoreSides,
   sessionSaver,
   type Session,
@@ -170,6 +173,134 @@ describe("captureSession and restoreSides", () => {
       { tabs: [], index: 0 },
       { tabs: [], index: 0 },
     ]);
+  });
+});
+
+describe("tabs inside archives", () => {
+  let mock: MockHandle;
+  let shown: PaneGroup[] = [];
+
+  beforeEach(() => {
+    const s = defaultScenario();
+    s.trees.local = tree({
+      "/home/user/": "",
+      "/home/user/docs/": "",
+      "/home/user/pack.zip": "zip-bytes",
+      "/home/user/broken.zip": "junk",
+    });
+    s.archives = {
+      "/home/user/pack.zip": tree({ "/docs/": "", "/docs/inner.txt": "inside", "/nested.tar": "tar-bytes", "/bad.tar": "junk" }),
+      "/nested.tar": tree({ "/deep/": "", "/deep/x.txt": "x" }),
+    };
+    mock = installMockBackend(s);
+    for (const id of [...openArchives.keys()]) openArchives.delete(id);
+    shown = [];
+    setShownLocations(() => shown.flatMap((g) => g.tabs.map((p) => p.location)));
+  });
+
+  const archiveTab = (path: string, nested: string[] = [], source = "/home/user/pack.zip") => ({
+    ...tab(path),
+    location: { fs: ARCHIVE_FS, path },
+    archive: { source: { fs: "local", path: source }, nested },
+  });
+
+  async function enter(g: PaneGroup, name: string) {
+    const p = g.current;
+    await p.activate(p.visible.find((e) => e.name === name)!);
+  }
+
+  it("saves where in the archive a tab was, not the archive's id", async () => {
+    const g = groups();
+    shown = g;
+    await g[0].current.open(HOME);
+    await enter(g[0], "pack.zip");
+    await enter(g[0], "docs");
+    expect(g[0].current.location?.fs).toMatch(/^archive:/);
+    const saved = captureSession(g, { split: 0.5, showInspector: true, activeSide: 0 });
+    expect(saved.sides[0].tabs[0].location).toEqual({ fs: ARCHIVE_FS, path: "/docs" });
+    expect(saved.sides[0].tabs[0].archive).toEqual({ source: { fs: "local", path: "/home/user/pack.zip" }, nested: [] });
+    expect(parseSession(JSON.parse(JSON.stringify(saved)))).toEqual(saved);
+  });
+
+  it("reopens the archive and the folder inside it", async () => {
+    const g = groups();
+    shown = g;
+    await restoreSides(g, parseSession(session([archiveTab("/docs")], [tab("/home/user")])), HOME);
+    const p = g[0].current;
+    expect(p.location?.fs).toMatch(/^archive:/);
+    expect(p.location?.path).toBe("/docs");
+    expect(p.visible.map((e) => e.name)).toEqual(["inner.txt"]);
+    expect(openArchives.get(p.location!.fs)?.source).toEqual({ fs: "local", path: "/home/user/pack.zip" });
+    // And it saves the same way again.
+    expect(captureSession(g, { split: 0.5, showInspector: true, activeSide: 0 }).sides[0].tabs[0]).toEqual(archiveTab("/docs"));
+  });
+
+  it("reopens an archive inside an archive", async () => {
+    const g = groups();
+    shown = g;
+    await restoreSides(g, parseSession(session([archiveTab("/deep", ["/nested.tar"])], [])), HOME);
+    const p = g[0].current;
+    expect(p.visible.map((e) => e.name)).toEqual(["x.txt"]);
+    expect(openArchives.size).toBe(2);
+    await p.up();
+    await p.up();
+    expect(p.current?.name).toBe("nested.tar");
+  });
+
+  it("tabs in the same archive share one open archive", async () => {
+    const g = groups();
+    shown = g;
+    await restoreSides(g, parseSession(session([archiveTab("/docs"), archiveTab("/")], [archiveTab("/")])), HOME);
+    expect(mock.calls("open_archive")).toHaveLength(1);
+    const fs = g[0].tabs[0].location?.fs;
+    expect(g[0].tabs[1].location?.fs).toBe(fs);
+    expect(g[1].current.location?.fs).toBe(fs);
+  });
+
+  it("a folder gone from the archive opens the nearest one above it", async () => {
+    const g = groups();
+    shown = g;
+    await restoreSides(g, parseSession(session([archiveTab("/docs/old")], [])), HOME);
+    expect(g[0].current.location?.path).toBe("/docs");
+    expect(g[0].current.location?.fs).toMatch(/^archive:/);
+  });
+
+  it("an archive that is gone or broken opens the folder that held it", async () => {
+    const g = groups();
+    shown = g;
+    const raw = session([archiveTab("/docs", [], "/home/user/gone.zip")], [archiveTab("/", [], "/home/user/broken.zip")]);
+    await restoreSides(g, parseSession(raw), DOCS);
+    expect(g[0].current.location).toEqual(HOME);
+    expect(g[1].current.location).toEqual(HOME);
+    expect(g[1].current.current?.name).toBe("broken.zip");
+    expect(g[1].current.error).toBeNull();
+  });
+
+  it("a broken archive inside an archive opens the outer one at it", async () => {
+    const g = groups();
+    shown = g;
+    await restoreSides(g, parseSession(session([archiveTab("/", ["/bad.tar"])], [])), HOME);
+    const p = g[0].current;
+    expect(p.location).toEqual({ fs: expect.stringMatching(/^archive:/), path: "/" });
+    expect(p.current?.name).toBe("bad.tar");
+  });
+
+  it("closes archives no restored tab ended up in", async () => {
+    const g = groups();
+    shown = g;
+    await g[0].current.open(HOME);
+    const archives = new RestoredArchives();
+    const unused = await archives.open({ fs: "local", path: "/home/user/pack.zip" });
+    expect(openArchives.has(unused.fsId)).toBe(true);
+    await archives.release(g);
+    expect(mock.lastCall("close_archive")).toEqual({ fsId: unused.fsId });
+    expect(openArchives.size).toBe(0);
+  });
+
+  it("drops a saved archive tab without its archive", () => {
+    const broken = { ...tab("/docs"), location: { fs: ARCHIVE_FS, path: "/docs" } };
+    const s = parseSession(session([broken, archiveTab("/x")], []))!;
+    expect(s.sides[0].tabs).toEqual([archiveTab("/x")]);
   });
 });
 
