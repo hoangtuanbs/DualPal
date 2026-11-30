@@ -30,6 +30,7 @@ tauri-plugin-process = "2"
 tauri-plugin-window-state = "2"
 
 [dev-dependencies]
+zip.workspace = true
 dualpal-testkit = { path = "../crates/dualpal-testkit" }
 tempfile.workspace = true
 insta = { version = "1", features = ["json"] }
