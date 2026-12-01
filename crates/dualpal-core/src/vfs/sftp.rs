@@ -24,7 +24,7 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::sync::Mutex;
 
 use super::{posix, Entry, EntryKind, FileSystem, Reader, Writer};
-use crate::connections::SshAuth;
+use crate::connections::{JumpHost, SshAuth};
 use crate::error::{Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -38,7 +38,23 @@ pub struct SftpParams {
     pub auth: SshAuth,
     pub secret: Option<String>,
     pub trust_fingerprint: Option<String>,
+    /// Host and port of the server whose fingerprint the user confirmed. The
+    /// trust applies only to that hop, so a jump host's confirmed key is not
+    /// accepted for the target. `None` applies the trust to any hop.
+    pub trust_host: Option<(String, u16)>,
     pub known_hosts: Option<PathBuf>,
+    /// Jump hosts to pass through, first hop first (empty means direct).
+    pub jumps: Vec<JumpHost>,
+}
+
+/// Whether the confirmed fingerprint may be used for `host:port`. With no
+/// `trust_host` it applies to any hop; otherwise only to that exact server
+/// (host compared case-insensitively, ignoring surrounding spaces).
+pub fn trust_applies(trust_host: &Option<(String, u16)>, host: &str, port: u16) -> bool {
+    match trust_host {
+        None => true,
+        Some((h, p)) => *p == port && h.trim().eq_ignore_ascii_case(host.trim()),
+    }
 }
 
 impl SftpParams {
@@ -108,6 +124,7 @@ enum HostCheck {
 struct Client {
     host: String,
     port: u16,
+    /// The confirmed fingerprint, already limited to this hop by `connect_hop`.
     trust: Option<String>,
     known_hosts: Option<PathBuf>,
     outcome: Arc<StdMutex<Option<HostCheck>>>,
@@ -256,7 +273,11 @@ fn replace_known_host(path: &Path, host: &str, port: u16, key: &PublicKey) -> st
 }
 
 struct Live {
+    /// The target server's session.
     handle: Handle<Client>,
+    /// Sessions of the jump hosts, kept alive because the target's tunnel
+    /// runs through them.
+    hops: Vec<Handle<Client>>,
     sftp: SftpSession,
 }
 
@@ -276,51 +297,55 @@ fn expand_home(p: &str) -> PathBuf {
 }
 
 async fn open_live(p: &SftpParams) -> Result<Live> {
-    let outcome = Arc::new(StdMutex::new(None));
     // Follow `DUALPAL_HOME` for the default known_hosts file too, so a test
     // or smoke run never learns keys into the real profile (PREP-02).
     let known_hosts = p
         .known_hosts
         .clone()
         .or_else(|| crate::places::home_dir().map(|h| h.join(".ssh").join("known_hosts")));
-    let handler = Client {
-        host: p.host.clone(),
-        port: p.port,
-        trust: p.trust_fingerprint.clone(),
-        known_hosts,
-        outcome: outcome.clone(),
-    };
     let config = Arc::new(client::Config {
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
         ..Default::default()
     });
-    let connecting = client::connect(config, (p.host.as_str(), p.port), handler);
-    let mut handle = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-        Err(_) => {
-            return Err(Error::Connection(format!(
-                "{}:{} did not answer",
-                p.host, p.port
-            )))
-        }
-        Ok(Err(e)) => {
-            return Err(match outcome.lock().unwrap().take() {
-                Some(HostCheck::Unknown(fingerprint)) => Error::UnknownHost {
-                    host: p.host.clone(),
-                    fingerprint,
-                },
-                Some(HostCheck::Changed(fingerprint, previous)) => Error::HostKeyChanged {
-                    host: p.host.clone(),
-                    fingerprint,
-                    previous,
-                },
-                None => Error::Connection(format!("{}:{}: {e}", p.host, p.port)),
-            })
-        }
-        Ok(Ok(h)) => h,
-    };
 
-    authenticate(&mut handle, p).await?;
+    // Jump hosts come first, each reached through the previous one. They
+    // sign in with the agent or a key file only: the connection's secret is
+    // the target's password or key passphrase, never a jump host's.
+    let mut hops: Vec<Handle<Client>> = Vec::new();
+    for jump in &p.jumps {
+        if matches!(jump.auth, SshAuth::Password) {
+            return Err(Error::AuthFailed(format!(
+                "{}: a jump host cannot sign in with a password",
+                jump.host
+            )));
+        }
+        let user = fill_jump_user(&jump.user, &jump.host, |k| std::env::var(k).ok())?;
+        let mut hop = connect_hop(
+            &config,
+            hops.last(),
+            &jump.host,
+            jump.port,
+            p.trust_fingerprint.clone(),
+            &p.trust_host,
+            known_hosts.clone(),
+        )
+        .await?;
+        authenticate_hop(&mut hop, &jump.host, &user, &jump.auth).await?;
+        hops.push(hop);
+    }
+
+    let mut handle = connect_hop(
+        &config,
+        hops.last(),
+        &p.host,
+        p.port,
+        p.trust_fingerprint.clone(),
+        &p.trust_host,
+        known_hosts,
+    )
+    .await?;
+    authenticate(&mut handle, &p.host, &p.user, &p.auth, p.secret.as_deref()).await?;
 
     let channel = handle
         .channel_open_session()
@@ -341,39 +366,189 @@ async fn open_live(p: &SftpParams) -> Result<Live> {
     let sftp = SftpSession::new_with_config(channel.into_stream(), sftp_config)
         .await
         .map_err(|e| Error::Connection(format!("SFTP did not start: {e}")))?;
-    Ok(Live { handle, sftp })
+    Ok(Live { handle, hops, sftp })
 }
 
-async fn authenticate(h: &mut Handle<Client>, p: &SftpParams) -> Result<()> {
-    let user = p.user.as_str();
-    let ok = match &p.auth {
+/// Open the SSH session to `host:port`: directly when `via` is `None`, or
+/// through a direct-tcpip tunnel opened on the previous hop's session.
+/// Host-key problems name this hop's host.
+async fn connect_hop(
+    config: &Arc<client::Config>,
+    via: Option<&Handle<Client>>,
+    host: &str,
+    port: u16,
+    trust: Option<String>,
+    trust_host: &Option<(String, u16)>,
+    known_hosts: Option<PathBuf>,
+) -> Result<Handle<Client>> {
+    let outcome = Arc::new(StdMutex::new(None));
+    let handler = Client {
+        host: host.to_string(),
+        port,
+        trust: trust.filter(|_| trust_applies(trust_host, host, port)),
+        known_hosts,
+        outcome: outcome.clone(),
+    };
+    let config = config.clone();
+    let connecting = async {
+        match via {
+            None => client::connect(config, (host, port), handler).await,
+            Some(hop) => {
+                let channel = hop
+                    .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+                    .await?;
+                client::connect_stream(config, channel.into_stream(), handler).await
+            }
+        }
+    };
+    match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+        Err(_) => Err(Error::Connection(format!("{host}:{port} did not answer"))),
+        Ok(Err(e)) => Err(match outcome.lock().unwrap().take() {
+            Some(HostCheck::Unknown(fingerprint)) => Error::UnknownHost {
+                host: host.to_string(),
+                port,
+                fingerprint,
+            },
+            Some(HostCheck::Changed(fingerprint, previous)) => Error::HostKeyChanged {
+                host: host.to_string(),
+                port,
+                fingerprint,
+                previous,
+            },
+            None => Error::Connection(format!("{host}:{port}: {e}")),
+        }),
+        Ok(Ok(h)) => Ok(h),
+    }
+}
+
+/// Sign in to one hop. `secret` is the password (Password auth) or the key
+/// passphrase; jump hosts get none.
+async fn authenticate(
+    h: &mut Handle<Client>,
+    host: &str,
+    user: &str,
+    auth: &SshAuth,
+    secret: Option<&str>,
+) -> Result<()> {
+    let ok = match auth {
         SshAuth::Password => {
-            let pw = p
-                .secret
-                .clone()
-                .ok_or_else(|| Error::AuthFailed("a password is needed".into()))?;
-            password(h, user, &pw).await?
+            let pw = secret.ok_or_else(|| Error::AuthFailed("a password is needed".into()))?;
+            password(h, user, pw).await?
         }
         SshAuth::KeyFile { path } => {
-            let key = load_key(expand_home(path), p.secret.as_deref()).map_err(|e| match e {
+            let key = load_key(expand_home(path), secret).map_err(|e| match e {
                 keys::Error::KeyIsEncrypted => {
-                    Error::AuthFailed("the key file needs its passphrase".into())
+                    Error::AuthFailed(format!("{host}: the key file needs its passphrase"))
                 }
                 e => Error::AuthFailed(format!("could not read the key file {path}: {e}")),
             })?;
             with_key(h, user, key).await?
         }
-        SshAuth::Agent => {
-            agent(h, user).await? || default_keys(h, user, p.secret.as_deref()).await?
-        }
+        SshAuth::Agent => agent(h, user).await? || default_keys(h, user, secret).await?,
     };
     if ok {
         Ok(())
     } else {
-        Err(Error::AuthFailed(format!(
-            "the server did not accept the sign-in for {user}"
-        )))
+        Err(Error::AuthFailed(rejected_message(host, user, None)))
     }
+}
+
+/// One way a jump hop can sign in, in the order it is tried.
+#[derive(Debug, PartialEq, Eq)]
+enum HopStep<'a> {
+    Agent,
+    KeyFile(&'a str),
+    DefaultKeys,
+}
+
+/// The order a jump host tries its sign-in methods: the agent first, then its
+/// own key file when one is configured (an `IdentityFile` narrows nothing), then
+/// the default key files in `~/.ssh`.
+fn hop_auth_order(auth: &SshAuth) -> Vec<HopStep<'_>> {
+    let mut steps = vec![HopStep::Agent];
+    if let SshAuth::KeyFile { path } = auth {
+        steps.push(HopStep::KeyFile(path));
+    }
+    steps.push(HopStep::DefaultKeys);
+    steps
+}
+
+/// Sign in to a jump hop with no passphrase (jump hosts never get one). Each
+/// method is tried in [`hop_auth_order`]; an encrypted key file is skipped and
+/// only reported when nothing else signs in.
+async fn authenticate_hop(
+    h: &mut Handle<Client>,
+    host: &str,
+    user: &str,
+    auth: &SshAuth,
+) -> Result<()> {
+    let mut key_problem: Option<String> = None;
+    for step in hop_auth_order(auth) {
+        let ok = match step {
+            HopStep::Agent => agent(h, user).await?,
+            HopStep::KeyFile(path) => match load_key(expand_home(path), None) {
+                Ok(key) => with_key(h, user, key).await?,
+                Err(keys::Error::KeyIsEncrypted) => {
+                    key_problem = Some(format!(
+                        "the key file {path} needs a passphrase, which a jump host cannot take"
+                    ));
+                    false
+                }
+                Err(e) => {
+                    key_problem = Some(format!("could not read the key file {path}: {e}"));
+                    false
+                }
+            },
+            HopStep::DefaultKeys => default_keys(h, user, None).await?,
+        };
+        if ok {
+            return Ok(());
+        }
+    }
+    Err(Error::AuthFailed(rejected_message(
+        host,
+        user,
+        key_problem.as_deref(),
+    )))
+}
+
+/// The user name for a jump hop: the entry's own, else the local user name
+/// (`USER`, then `USERNAME` on Windows, then `LOGNAME`), as OpenSSH does.
+/// `env` is the environment lookup, so tests can pass their own.
+pub(crate) fn fill_jump_user(
+    user: &str,
+    host: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
+    let user = user.trim();
+    if !user.is_empty() {
+        return Ok(user.to_string());
+    }
+    ["USER", "USERNAME", "LOGNAME"]
+        .into_iter()
+        .find_map(|var| {
+            env(var)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .ok_or_else(|| {
+            Error::AuthFailed(format!("no user name for jump host {host}: use user@host"))
+        })
+}
+
+/// The sign-in refusal, naming the user only when there is one.
+fn rejected_message(host: &str, user: &str, extra: Option<&str>) -> String {
+    let who = if user.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" for {user}")
+    };
+    let mut msg = format!("{host}: the server did not accept the sign-in{who}");
+    if let Some(extra) = extra {
+        msg.push_str("; ");
+        msg.push_str(extra);
+    }
+    msg
 }
 
 fn conn_err(e: russh::Error) -> Error {
@@ -588,6 +763,12 @@ impl SftpFs {
             .handle
             .disconnect(russh::Disconnect::ByApplication, "", "en")
             .await;
+        // Innermost hop first: the target's tunnel runs through the last one.
+        for hop in live.hops.iter().rev() {
+            let _ = hop
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        }
     }
 }
 
@@ -844,7 +1025,8 @@ impl FileSystem for SftpFs {
 }
 
 /// Hosts from an OpenSSH client config file (`~/.ssh/config`), for the
-/// "add connection" dialog. Wildcard patterns are skipped.
+/// "add connection" dialog. Wildcard patterns are skipped. `jumps` holds the
+/// `ProxyJump` hops. `ProxyCommand` is not supported.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshConfigHost {
@@ -853,6 +1035,10 @@ pub struct SshConfigHost {
     pub user: Option<String>,
     pub port: Option<u16>,
     pub identity_file: Option<String>,
+    pub jumps: Vec<JumpHost>,
+    /// Set when the host's `ProxyJump` is malformed; `jumps` is then empty
+    /// (no partial chain is ever used). Holds the offending text.
+    pub jumps_error: Option<String>,
 }
 
 pub fn ssh_config_hosts(path: Option<&Path>) -> Vec<SshConfigHost> {
@@ -869,8 +1055,123 @@ pub fn ssh_config_hosts(path: Option<&Path>) -> Vec<SshConfigHost> {
     parse_ssh_config(&text)
 }
 
+/// One entry of a `ProxyJump` value, before the defaults are filled in.
+#[derive(Debug, PartialEq, Eq)]
+struct JumpRef {
+    user: Option<String>,
+    host: String,
+    port: Option<u16>,
+}
+
+/// `[user@]host[:port]` or `ssh://[user@]host[:port]` (OpenSSH accepts both),
+/// with IPv6 in brackets (`[::1]:22`). Bare IPv6 (`fe80::1`) is also taken as a
+/// host with the default port, since with more than one colon there is no
+/// port to split off; a port needs brackets.
+fn parse_jump_ref(entry: &str) -> Option<JumpRef> {
+    let entry = entry.trim();
+    let entry = entry
+        .strip_prefix("ssh://")
+        .or_else(|| entry.strip_prefix("SSH://"))
+        .unwrap_or(entry);
+    let (user, rest) = match entry.rsplit_once('@') {
+        Some((user, rest)) => {
+            let user = user.trim();
+            if user.is_empty() {
+                return None;
+            }
+            (Some(user.to_string()), rest)
+        }
+        None => (None, entry),
+    };
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':')?.parse::<u16>().ok()?),
+        };
+        (host, port)
+    } else if rest.matches(':').count() == 1 {
+        let (host, port) = rest.split_once(':')?;
+        (host, Some(port.parse::<u16>().ok()?))
+    } else {
+        (rest, None)
+    };
+    let host = host.trim();
+    if host.is_empty() || port == Some(0) || host.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(JumpRef {
+        user,
+        host: host.to_string(),
+        port,
+    })
+}
+
+/// Parse the comma-separated entries of a `ProxyJump` value. `none` gives an
+/// empty list. If ANY entry is malformed the whole value is invalid: the error
+/// is the offending entry's text, and no partial chain is returned.
+fn parse_jump_refs(spec: &str) -> std::result::Result<Vec<JumpRef>, String> {
+    if spec.trim().eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    spec.split(',')
+        .map(|entry| parse_jump_ref(entry).ok_or_else(|| entry.trim().to_string()))
+        .collect()
+}
+
+/// Parse an OpenSSH `ProxyJump` value: comma-separated `[user@]host[:port]`
+/// (or `ssh://` URLs) entries, first hop first. Default port 22, empty user,
+/// agent sign-in. `none` means no jump hosts. If any entry is malformed the
+/// result is `Err` with that entry's text.
+pub fn parse_jump_spec(spec: &str) -> std::result::Result<Vec<JumpHost>, String> {
+    Ok(parse_jump_refs(spec)?
+        .into_iter()
+        .map(|r| JumpHost {
+            host: r.host,
+            port: r.port.unwrap_or(22),
+            user: r.user.unwrap_or_default(),
+            auth: SshAuth::Agent,
+        })
+        .collect())
+}
+
+/// Resolve a `ProxyJump` value against the Host blocks of the same file. An
+/// entry naming a block (matched case-insensitively, as OpenSSH does) takes
+/// that block's HostName, User, Port and IdentityFile; values written in the
+/// entry itself win. An IdentityFile is only a key to try: the hop still tries
+/// the agent first and the default keys after it.
+fn resolve_jumps(
+    spec: &str,
+    hosts: &[SshConfigHost],
+) -> std::result::Result<Vec<JumpHost>, String> {
+    Ok(parse_jump_refs(spec)?
+        .into_iter()
+        .map(
+            |r| match hosts.iter().find(|h| h.alias.eq_ignore_ascii_case(&r.host)) {
+                Some(block) => JumpHost {
+                    host: block.host_name.clone(),
+                    port: r.port.or(block.port).unwrap_or(22),
+                    user: r.user.or_else(|| block.user.clone()).unwrap_or_default(),
+                    auth: match &block.identity_file {
+                        Some(path) => SshAuth::KeyFile { path: path.clone() },
+                        None => SshAuth::Agent,
+                    },
+                },
+                None => JumpHost {
+                    host: r.host,
+                    port: r.port.unwrap_or(22),
+                    user: r.user.unwrap_or_default(),
+                    auth: SshAuth::Agent,
+                },
+            },
+        )
+        .collect())
+}
+
 pub fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
     let mut out: Vec<SshConfigHost> = Vec::new();
+    // The raw `ProxyJump` value of each entry in `out`, resolved after the loop.
+    let mut proxy: Vec<Option<String>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -899,6 +1200,7 @@ pub fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
                         host_name: alias.to_string(),
                         ..Default::default()
                     });
+                    proxy.push(None);
                 }
             }
             "match" => current.clear(),
@@ -916,7 +1218,27 @@ pub fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
                     out[i].identity_file = Some(value.to_string());
                 }
             }),
+            "proxyjump" => current.iter().for_each(|&i| {
+                if proxy[i].is_none() {
+                    proxy[i] = Some(value.to_string());
+                }
+            }),
             _ => {}
+        }
+    }
+    // Second pass: a ProxyJump alias can name a Host block later in the file.
+    // A malformed value leaves the host with no jumps at all and says why.
+    let resolved: Vec<std::result::Result<Vec<JumpHost>, String>> = proxy
+        .iter()
+        .map(|spec| match spec {
+            Some(spec) => resolve_jumps(spec, &out),
+            None => Ok(Vec::new()),
+        })
+        .collect();
+    for (host, jumps) in out.iter_mut().zip(resolved) {
+        match jumps {
+            Ok(jumps) => host.jumps = jumps,
+            Err(bad) => host.jumps_error = Some(bad),
         }
     }
     out
@@ -943,6 +1265,21 @@ mod tests {
     }
 
     #[test]
+    fn trust_for_one_host_does_not_apply_to_another() {
+        let jump = Some(("jump.example.com".to_string(), 2222));
+        // The confirmed jump does not cover the target, even on the same sshd.
+        assert!(!trust_applies(&jump, "127.0.0.1", 22));
+        assert!(!trust_applies(&jump, "jump.example.com", 22));
+        assert!(!trust_applies(&jump, "other.example.com", 2222));
+        // Same host and port, ignoring case and surrounding spaces.
+        assert!(trust_applies(&jump, "jump.example.com", 2222));
+        assert!(trust_applies(&jump, "  JUMP.Example.COM ", 2222));
+        // No trust host: the old behaviour, applies to every hop.
+        assert!(trust_applies(&None, "127.0.0.1", 22));
+        assert!(trust_applies(&None, "jump.example.com", 2222));
+    }
+
+    #[test]
     /// CON-016
     fn host_field_accepts_user_at_host() {
         let p = |host: &str, user: &str| {
@@ -953,7 +1290,9 @@ mod tests {
                 auth: SshAuth::Agent,
                 secret: None,
                 trust_fingerprint: None,
+                trust_host: None,
                 known_hosts: None,
+                jumps: Vec::new(),
             }
             .normalized()
         };
@@ -1023,5 +1362,224 @@ mod tests {
         );
         assert!(keys::check_known_hosts_path("example.com", 22, &new_key, &path).unwrap());
         assert!(!dir.path().join(".known_hosts.dualpal-tmp").exists());
+    }
+
+    #[test]
+    /// CON-JUMP-3
+    fn parses_jump_specs() {
+        let one = parse_jump_spec("bastion").unwrap();
+        assert_eq!(
+            one,
+            vec![JumpHost {
+                host: "bastion".into(),
+                port: 22,
+                user: String::new(),
+                auth: SshAuth::Agent,
+            }]
+        );
+
+        let full = parse_jump_spec("deploy@gw.example.com:2222").unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].host, "gw.example.com");
+        assert_eq!(full[0].port, 2222);
+        assert_eq!(full[0].user, "deploy");
+
+        let chain = parse_jump_spec("a@one, two:2200 ,[::1]:2022,three").unwrap();
+        let hosts: Vec<(&str, u16, &str)> = chain
+            .iter()
+            .map(|j| (j.host.as_str(), j.port, j.user.as_str()))
+            .collect();
+        assert_eq!(
+            hosts,
+            vec![
+                ("one", 22, "a"),
+                ("two", 2200, ""),
+                ("::1", 2022, ""),
+                ("three", 22, ""),
+            ]
+        );
+    }
+
+    #[test]
+    /// CON-JUMP-3
+    fn jump_spec_none_and_malformed_entries() {
+        assert!(parse_jump_spec("none").unwrap().is_empty());
+        assert!(parse_jump_spec(" NONE ").unwrap().is_empty());
+        // One malformed entry makes the whole value invalid: no shortened chain.
+        for bad in [
+            "good,@nouser",
+            "good,host:notaport",
+            "host:0,ok",
+            "good,,ok",
+            "user@,ok:22",
+            "ok,a b",
+        ] {
+            assert!(parse_jump_spec(bad).is_err(), "{bad} should be invalid");
+        }
+        assert_eq!(
+            parse_jump_spec("good,host:notaport").unwrap_err(),
+            "host:notaport"
+        );
+        // Bare IPv6 is a host with the default port; a port needs brackets.
+        let bare = parse_jump_spec("fe80::1").unwrap();
+        assert_eq!((bare[0].host.as_str(), bare[0].port), ("fe80::1", 22));
+    }
+
+    #[test]
+    fn jump_spec_accepts_ssh_urls() {
+        let urls = parse_jump_spec("ssh://deploy@gw.example.com:2222, ssh://edge").unwrap();
+        let got: Vec<(&str, u16, &str)> = urls
+            .iter()
+            .map(|j| (j.host.as_str(), j.port, j.user.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![("gw.example.com", 2222, "deploy"), ("edge", 22, "")]
+        );
+        assert!(parse_jump_spec("ssh://").is_err());
+    }
+
+    #[test]
+    fn malformed_proxy_jump_gives_no_chain_and_an_error() {
+        let hosts = parse_ssh_config(
+            "Host gw\n  HostName gateway.example.com\n\n\
+             Host bad\n  HostName 10.0.0.9\n  ProxyJump gw,host:notaport\n\n\
+             Host good\n  HostName 10.0.0.8\n  ProxyJump gw\n",
+        );
+        let by = |alias: &str| hosts.iter().find(|h| h.alias == alias).unwrap();
+        assert!(by("bad").jumps.is_empty(), "no partial chain");
+        assert_eq!(by("bad").jumps_error.as_deref(), Some("host:notaport"));
+        assert_eq!(by("good").jumps.len(), 1);
+        assert_eq!(by("good").jumps_error, None);
+    }
+
+    #[test]
+    fn proxy_jump_alias_match_ignores_case() {
+        let hosts = parse_ssh_config(
+            "Host GW\n  HostName gateway.example.com\n  User jumper\n\n\
+             Host inner\n  HostName 10.0.0.5\n  ProxyJump gw\n",
+        );
+        let inner = hosts.iter().find(|h| h.alias == "inner").unwrap();
+        assert_eq!(inner.jumps[0].host, "gateway.example.com");
+        assert_eq!(inner.jumps[0].user, "jumper");
+    }
+
+    #[test]
+    fn jump_user_is_filled_from_the_environment() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        // The entry's own user always wins.
+        assert_eq!(
+            fill_jump_user("ann", "gw", env(&[("USER", "bob")])).unwrap(),
+            "ann"
+        );
+        // USER first, then USERNAME (Windows), then LOGNAME.
+        assert_eq!(
+            fill_jump_user("", "gw", env(&[("USER", "bob")])).unwrap(),
+            "bob"
+        );
+        assert_eq!(
+            fill_jump_user("", "gw", env(&[("USERNAME", "carol"), ("LOGNAME", "x")])).unwrap(),
+            "carol"
+        );
+        assert_eq!(
+            fill_jump_user("", "gw", env(&[("LOGNAME", "dan")])).unwrap(),
+            "dan"
+        );
+        // Blank values do not count.
+        assert_eq!(
+            fill_jump_user("", "gw", env(&[("USER", "  "), ("LOGNAME", "eve")])).unwrap(),
+            "eve"
+        );
+        // Nothing to fill from: a clear error, never a blank user name.
+        let err = fill_jump_user("", "gw.example.com", env(&[])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "sign-in failed: no user name for jump host gw.example.com: use user@host"
+        );
+    }
+
+    #[test]
+    fn rejection_names_the_user_only_when_there_is_one() {
+        assert_eq!(
+            rejected_message("gw", "ann", None),
+            "gw: the server did not accept the sign-in for ann"
+        );
+        assert_eq!(
+            rejected_message("gw", "  ", None),
+            "gw: the server did not accept the sign-in"
+        );
+        assert_eq!(
+            rejected_message("gw", "", Some("the key file k needs a passphrase")),
+            "gw: the server did not accept the sign-in; the key file k needs a passphrase"
+        );
+    }
+
+    #[test]
+    fn jump_hop_tries_agent_then_key_file_then_default_keys() {
+        let key = SshAuth::KeyFile {
+            path: "~/.ssh/id_gw".into(),
+        };
+        assert_eq!(
+            hop_auth_order(&key),
+            vec![
+                HopStep::Agent,
+                HopStep::KeyFile("~/.ssh/id_gw"),
+                HopStep::DefaultKeys
+            ]
+        );
+        assert_eq!(
+            hop_auth_order(&SshAuth::Agent),
+            vec![HopStep::Agent, HopStep::DefaultKeys]
+        );
+    }
+
+    #[test]
+    /// CON-JUMP-4
+    fn parses_proxy_jump_and_resolves_aliases() {
+        let hosts = parse_ssh_config(
+            "Host gw\n  HostName gateway.example.com\n  User jumper\n  Port 2200\n  IdentityFile ~/.ssh/id_gw\n\n\
+             Host inner\n  HostName 10.0.0.5\n  ProxyJump gw\n\n\
+             Host direct\n  HostName 10.0.0.6\n  ProxyJump edge.example.com\n\n\
+             Host none\n  ProxyJump none\n\n\
+             Host *\n  ProxyJump gw\n",
+        );
+        let by = |alias: &str| hosts.iter().find(|h| h.alias == alias).unwrap();
+        assert_eq!(hosts.len(), 4, "the wildcard block is not a host");
+        assert!(by("gw").jumps.is_empty());
+        assert_eq!(
+            by("inner").jumps,
+            vec![JumpHost {
+                host: "gateway.example.com".into(),
+                port: 2200,
+                user: "jumper".into(),
+                auth: SshAuth::KeyFile {
+                    path: "~/.ssh/id_gw".into()
+                },
+            }]
+        );
+        assert_eq!(
+            by("direct").jumps,
+            vec![JumpHost {
+                host: "edge.example.com".into(),
+                port: 22,
+                user: String::new(),
+                auth: SshAuth::Agent,
+            }]
+        );
+        assert!(by("none").jumps.is_empty());
+    }
+
+    #[test]
+    /// CON-JUMP-4
+    fn wildcard_only_proxy_jump_is_not_emitted() {
+        let hosts = parse_ssh_config("Host *.internal\n  ProxyJump gw\n");
+        assert!(hosts.is_empty());
     }
 }

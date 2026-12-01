@@ -23,12 +23,17 @@ pub enum Error {
     AuthFailed(String),
     /// The server's host key is not in known_hosts yet; the user must confirm it.
     #[error("unknown host {host}, key fingerprint {fingerprint}")]
-    UnknownHost { host: String, fingerprint: String },
+    UnknownHost {
+        host: String,
+        port: u16,
+        fingerprint: String,
+    },
     /// The server's host key differs from the one in known_hosts. `previous`
     /// is the fingerprint recorded before, when it can be read.
     #[error("the host key of {host} has changed (now {fingerprint}); this could be an attack")]
     HostKeyChanged {
         host: String,
+        port: u16,
         fingerprint: String,
         previous: Option<String>,
     },
@@ -113,9 +118,17 @@ impl Error {
 impl Serialize for Error {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut st = s.serialize_struct("Error", 4)?;
+        let mut st = s.serialize_struct("Error", 7)?;
         st.serialize_field("kind", self.kind())?;
         st.serialize_field("message", &self.to_string())?;
+        // The host and port name the server the user has to trust (the UI
+        // shows them in the trust prompt).
+        if let Error::UnknownHost { host, port, .. } | Error::HostKeyChanged { host, port, .. } =
+            self
+        {
+            st.serialize_field("host", host)?;
+            st.serialize_field("port", port)?;
+        }
         if let Error::UnknownHost { fingerprint, .. } | Error::HostKeyChanged { fingerprint, .. } =
             self
         {

@@ -178,6 +178,10 @@ export interface ErrorInfo {
   fingerprint?: string;
   /** The fingerprint recorded before, for `hostKeyChanged`, when it could be read. */
   previousFingerprint?: string;
+  /** The host whose key is in question: the server, or a jump host on the way to it. */
+  host?: string;
+  /** The port of `host`. */
+  port?: number;
 }
 
 export interface Progress {
@@ -252,10 +256,18 @@ export interface Favorite {
 
 export type SshAuth = { method: "password" } | { method: "keyFile"; path: string } | { method: "agent" };
 
+/** A jump host (ProxyJump) the SSH connection goes through first. */
+export interface JumpHost {
+  host: string;
+  port: number;
+  user: string;
+  auth: SshAuth;
+}
+
 export type FtpSecurity = "none" | "explicit" | "implicit";
 
 export type Endpoint =
-  | { type: "sftp"; host: string; port: number; user: string; auth: SshAuth }
+  | { type: "sftp"; host: string; port: number; user: string; auth: SshAuth; jumps?: JumpHost[] }
   | { type: "ftp"; host: string; port: number; user: string; security: FtpSecurity }
   | { type: "webDav"; url: string; user: string }
   | {
@@ -314,6 +326,10 @@ export interface SshConfigHost {
   user: string | null;
   port: number | null;
   identityFile: string | null;
+  /** ProxyJump hosts from the config; empty when there are none. */
+  jumps: JumpHost[];
+  /** Why the ProxyJump in the config could not be read; null when it could (or there is none). */
+  jumpsError: string | null;
 }
 
 export type EditStatus = "watching" | "uploading" | "uploaded" | "failed" | "conflict" | "stopped";
@@ -688,12 +704,25 @@ export const api = {
     invoke<ConnectionView>("save_connection", { connection, secret }),
   removeConnection: (id: string) => invoke<void>("remove_connection", { id }),
   reorderConnections: (ids: string[]) => invoke<void>("reorder_connections", { ids }),
-  connect: (id: string, opts: { secret?: string | null; remember?: boolean; trust?: string | null } = {}) =>
+  connect: (
+    id: string,
+    opts: {
+      secret?: string | null;
+      remember?: boolean;
+      trust?: string | null;
+      /** The host whose fingerprint `trust` confirms: the server, or a jump host. */
+      trustHost?: string | null;
+      /** The port of `trustHost`. */
+      trustPort?: number | null;
+    } = {},
+  ) =>
     invoke<{ location: Location; name: string }>("connect", {
       id,
       secret: opts.secret ?? null,
       remember: opts.remember ?? false,
       trust: opts.trust ?? null,
+      // Sent only when the trust prompt named a host, so existing calls keep their arguments.
+      ...(opts.trustHost ? { trustHost: opts.trustHost, trustPort: opts.trustPort ?? null } : {}),
     }),
   disconnect: (id: string) => invoke<void>("disconnect", { id }),
   addConnectionFavorite: (id: string, favorite: RemoteFavorite) =>

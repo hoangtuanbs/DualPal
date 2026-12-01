@@ -201,6 +201,7 @@ fn connections_keep_secrets_out_of_the_file() {
                     port: 22,
                     user: "deploy".into(),
                     auth: SshAuth::Password,
+                    jumps: Vec::new(),
                 },
                 initial_path: None,
                 favorites: vec![],
@@ -370,6 +371,7 @@ async fn sftp_backend_against_a_real_server() {
             port: port.parse().unwrap(),
             user: user.into(),
             auth: SshAuth::KeyFile { path: key.clone() },
+            jumps: Vec::new(),
         },
         initial_path: None,
         favorites: vec![],
@@ -377,6 +379,7 @@ async fn sftp_backend_against_a_real_server() {
     let opts = |trust: Option<String>| ConnectOptions {
         secret: None,
         trust_fingerprint: trust,
+        trust_host: None,
         known_hosts: Some(known_hosts.clone()),
         known_certs: None,
     };
@@ -444,6 +447,7 @@ async fn sftp_backend_against_a_real_server() {
             port: port.parse().unwrap(),
             user: user.into(),
             auth: SshAuth::Password,
+            jumps: Vec::new(),
         },
         ..conn.clone()
     };
@@ -795,6 +799,7 @@ async fn ftp_round_trip(var: &str, security: dualpal_core::vfs::FtpSecurity) {
     let known = tmp.path().join("known_certificates.json");
     let opts = |trust: Option<String>| ConnectOptions {
         trust_fingerprint: trust,
+        trust_host: None,
         known_certs: Some(known.clone()),
         ..Default::default()
     };

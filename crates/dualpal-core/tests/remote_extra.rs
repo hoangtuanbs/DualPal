@@ -17,6 +17,7 @@ fn sftp_conn(host: &str, port: u16, user: &str, auth: SshAuth) -> Connection {
             port,
             user: user.into(),
             auth,
+            jumps: Vec::new(),
         },
         initial_path: None,
         favorites: vec![],
@@ -49,6 +50,7 @@ async fn key_with_passphrase() {
     let opts = |secret: Option<String>, trust: Option<String>| ConnectOptions {
         secret,
         trust_fingerprint: trust,
+        trust_host: None,
         known_hosts: Some(known_hosts.clone()),
         known_certs: None,
     };

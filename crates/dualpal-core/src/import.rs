@@ -171,6 +171,7 @@ fn winscp_session(name: &str, s: &HashMap<String, String>) -> Draft {
                 port: port(field(s, "PortNumber"), 22)?,
                 user: user.into(),
                 auth,
+                jumps: Vec::new(),
             }
         }
         "5" => {
@@ -303,6 +304,7 @@ fn filezilla_server(label: &str, host: &str, s: &Node) -> Draft {
                 port: port(s.child_text("Port").as_deref(), 22)?,
                 user,
                 auth,
+                jumps: Vec::new(),
             }
         }
         // FTP and FTP over TLS share protocol 0, and the export's encryption
@@ -374,6 +376,7 @@ fn cyberduck_bookmark(name: &str, host: &str, v: &HashMap<String, String>) -> Dr
                 port: port(port_text, 22)?,
                 user: user.into(),
                 auth: SshAuth::Password,
+                jumps: Vec::new(),
             }
         }
         protocol @ ("ftp" | "ftp-tls" | "ftp-ssl") => {

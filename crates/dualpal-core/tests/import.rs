@@ -91,6 +91,7 @@ fn imp_001_winscp_imports_sftp_and_ftp_with_decoded_password() {
             port: 2222,
             user: "alice".into(),
             auth: SshAuth::Password,
+            jumps: Vec::new(),
         }
     );
     assert_eq!(work.secret.as_deref(), Some("s3cret"));
@@ -150,6 +151,7 @@ fn imp_003_winscp_key_file_auth_has_no_password_requirement() {
             auth: SshAuth::KeyFile {
                 path: "C:\\Keys\\grace.ppk".into()
             },
+            jumps: Vec::new(),
         }
     );
     assert!(key.password_missing);
@@ -267,6 +269,7 @@ fn imp_010_filezilla_imports_sftp_with_base64_password_and_folders() {
             port: 22,
             user: "alice".into(),
             auth: SshAuth::Password,
+            jumps: Vec::new(),
         }
     );
     assert_eq!(docs.secret.as_deref(), Some("s3cret"));
@@ -282,6 +285,7 @@ fn imp_010_filezilla_imports_sftp_with_base64_password_and_folders() {
             auth: SshAuth::KeyFile {
                 path: "/home/bob/.ssh/id_ed25519".into()
             },
+            jumps: Vec::new(),
         }
     );
     assert!(client.password_missing);
@@ -390,6 +394,7 @@ fn imp_020_cyberduck_imports_sftp_webdav_and_ftp_without_passwords() {
             port: 22,
             user: "alice".into(),
             auth: SshAuth::Password,
+            jumps: Vec::new(),
         }
     );
     assert_eq!(

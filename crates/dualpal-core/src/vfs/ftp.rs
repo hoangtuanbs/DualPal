@@ -342,11 +342,13 @@ impl FtpFs {
                         return Err(match stored {
                             Some(previous) => Error::HostKeyChanged {
                                 host: fs.p.host.clone(),
+                                port: fs.p.port,
                                 fingerprint: fp,
                                 previous: Some(previous),
                             },
                             None => Error::UnknownHost {
                                 host: fs.p.host.clone(),
+                                port: fs.p.port,
                                 fingerprint: fp,
                             },
                         });

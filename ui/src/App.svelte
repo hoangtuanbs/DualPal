@@ -9,6 +9,7 @@
     type ActivityRecord,
     type Connection,
     type ConnectionView,
+    type ErrorInfo,
     type EditSession,
     type ConflictPolicy,
     type Favorite,
@@ -24,6 +25,9 @@
   import Dialog from "./lib/Dialog.svelte";
   import OperationsPanel from "./lib/OperationsPanel.svelte";
   import type { TransferDefaults } from "./lib/transfers";
+
+  /** Options for connecting: a password, remembering it, and a confirmed host key. */
+  type ConnectOpts = NonNullable<Parameters<typeof api.connect>[1]>;
   import Pane from "./lib/Pane.svelte";
   import Inspector from "./lib/Inspector.svelte";
   import ContextMenu, { type MenuItem } from "./lib/ContextMenu.svelte";
@@ -475,18 +479,31 @@
   function connectTo(
     c: ConnectionView,
     path?: string,
-    opts: { secret?: string; remember?: boolean; trust?: string } = {},
+    opts: ConnectOpts = {},
     // The pane that was active when the user asked, kept through the prompts.
     pane: PaneState = active,
   ) {
     return connectThen(c, (loc) => pane.open(path ? { fs: loc.fs, path } : loc), opts);
   }
 
+  /** The host a trust error is about, when it is a jump host on the way to the
+   *  server `c` (not the server itself); null when it is the server, or unknown.
+   *  The same name on another port is a different server, so a jump host. The
+   *  port is compared only when both the error and the SFTP endpoint have one. */
+  function viaJumpHost(c: ConnectionView, host: string | undefined, port?: number): string | null {
+    if (!host || (c.endpoint.type !== "sftp" && c.endpoint.type !== "ftp")) return null;
+    const name = host.trim();
+    const sameName = name.toLowerCase() === c.endpoint.host.trim().toLowerCase();
+    const ownPort = c.endpoint.type === "sftp" ? c.endpoint.port : undefined;
+    const samePort = port === undefined || ownPort === undefined || port === ownPort;
+    return sameName && samePort ? null : name;
+  }
+
   /** Connect, asking for what is needed, then run `after` with the start folder. */
   async function connectThen(
     c: ConnectionView,
     after: (start: Location) => Promise<void> | void,
-    opts: { secret?: string; remember?: boolean; trust?: string } = {},
+    opts: ConnectOpts = {},
   ) {
     // Already connecting: a second handshake would stack up password prompts,
     // so wait for the one under way and then run this request's own step.
@@ -508,7 +525,10 @@
       await after(r.location);
     } catch (e) {
       const kind = errorKind(e);
-      const fp = (e as { fingerprint?: string }).fingerprint;
+      const info = e as ErrorInfo;
+      const fp = info.fingerprint;
+      // A host-key error for a jump host names that host, not the server.
+      const jump = viaJumpHost(c, info.host, info.port);
       if (kind === "locked") {
         // Not awaited: this attempt ends here and a new one starts once unlocked.
         unlockSecrets().then((ok) => {
@@ -516,31 +536,33 @@
         });
       } else if (kind === "unknownHost" && fp) {
         dialog = {
-          title: `Trust ${c.name}?`,
-          message:
-            c.endpoint.type === "ftp"
+          title: jump ? `Trust jump host ${jump}?` : `Trust ${c.name}?`,
+          message: jump
+            ? `This jump host is on the way to ${c.name}. Check its fingerprint before you trust it.\n\nIts key fingerprint is ${fp}. It will be added to ~/.ssh/known_hosts.`
+            : c.endpoint.type === "ftp"
               ? `This server's certificate is not signed by an authority your computer trusts, which is normal for routers and NAS boxes. Check that its fingerprint is\n\n${fp}\n\nbefore you continue. Dual Pal will remember it for this server.`
               : `Dual Pal has not connected to this server before. Check that its key fingerprint is ${fp} before you continue. It will be added to ~/.ssh/known_hosts.`,
           confirmLabel: "Trust and connect",
-          onconfirm: () => connectThen(c, after, { ...opts, trust: fp }),
+          onconfirm: () => connectThen(c, after, { ...opts, trust: fp, trustHost: info.host ?? null, trustPort: info.port ?? null }),
         };
       } else if (kind === "hostKeyChanged" && fp) {
         // Never accepted silently: the user sees both fingerprints and must
         // choose to replace the recorded one. Cancel leaves it as it was.
-        const prev = (e as { previousFingerprint?: string }).previousFingerprint;
+        const prev = info.previousFingerprint;
         const what = c.endpoint.type === "ftp" ? "certificate" : "host key";
         const where = c.endpoint.type === "ftp" ? "Dual Pal" : "~/.ssh/known_hosts";
         dialog = {
-          title: `${c.name}'s ${what} has changed`,
+          title: jump ? `Jump host ${jump}'s ${what} has changed` : `${c.name}'s ${what} has changed`,
           message:
-            `The server now presents a different ${what} than the one recorded for it. ` +
+            (jump ? `This jump host is on the way to ${c.name}. It now presents` : `The server now presents`) +
+            ` a different ${what} than the one recorded for it. ` +
             `This happens when the server was reinstalled or its keys were regenerated, but it can also mean someone is intercepting the connection.\n\n` +
             (prev ? `Recorded:  ${prev}\n` : "") +
             `Now:  ${fp}\n\n` +
             `Only continue if you know why it changed, or have checked the new fingerprint with the server's owner. The recorded ${what} in ${where} will be replaced.`,
           confirmLabel: "Replace key and connect",
           danger: true,
-          onconfirm: () => connectThen(c, after, { ...opts, trust: fp }),
+          onconfirm: () => connectThen(c, after, { ...opts, trust: fp, trustHost: info.host ?? null, trustPort: info.port ?? null }),
         };
       } else if (kind === "authFailed" && c.endpoint.type === "sftp" && c.endpoint.auth.method !== "agent") {
         const what = c.endpoint.auth.method === "keyFile" ? "key passphrase" : "password";

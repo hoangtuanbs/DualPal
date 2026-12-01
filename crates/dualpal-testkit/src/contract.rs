@@ -660,10 +660,12 @@ pub fn errors_serialise() {
         Error::AuthFailed("no".into()),
         Error::UnknownHost {
             host: "h".into(),
+            port: 2222,
             fingerprint: "SHA256:x".into(),
         },
         Error::HostKeyChanged {
             host: "h".into(),
+            port: 2222,
             fingerprint: "SHA256:x".into(),
             previous: Some("SHA256:old".into()),
         },
@@ -689,6 +691,8 @@ pub fn errors_serialise() {
         json!({
             "kind": "unknownHost",
             "message": "unknown host h, key fingerprint SHA256:x",
+            "host": "h",
+            "port": 2222,
             "fingerprint": "SHA256:x"
         })
     );
@@ -732,13 +736,17 @@ pub fn errors_serialise() {
   },
   {
     "fingerprint": "SHA256:x",
+    "host": "h",
     "kind": "unknownHost",
-    "message": "unknown host h, key fingerprint SHA256:x"
+    "message": "unknown host h, key fingerprint SHA256:x",
+    "port": 2222
   },
   {
     "fingerprint": "SHA256:x",
+    "host": "h",
     "kind": "hostKeyChanged",
     "message": "the host key of h has changed (now SHA256:x); this could be an attack",
+    "port": 2222,
     "previousFingerprint": "SHA256:old"
   },
   {
