@@ -56,6 +56,7 @@ pub async fn sftp_from_env() -> Option<TestFs> {
     let opts = |trust: Option<String>| ConnectOptions {
         secret: None,
         trust_fingerprint: trust,
+        trust_host: None,
         known_hosts: Some(known_hosts.clone()),
         known_certs: None,
     };
@@ -97,6 +98,7 @@ pub async fn ftp_from_env(var: &str, security: FtpSecurity) -> Option<TestFs> {
     };
     let opts = |trust: Option<String>| ConnectOptions {
         trust_fingerprint: trust,
+        trust_host: None,
         known_certs: Some(temp.path().join("known_certificates.json")),
         ..Default::default()
     };

@@ -183,3 +183,21 @@ describe("find files", () => {
     expect(res.filesRead).toBe(2);
   });
 });
+
+describe("connect trust arguments", () => {
+  it("passes the trusted host and port through, and null when not given", async () => {
+    const mock = installMockBackend();
+    await api.connect("c1", { trust: "SHA256:jumpkey", trustHost: "bastion.example", trustPort: 2200 });
+    expect(mock.lastCall("connect")).toEqual({
+      id: "c1",
+      secret: null,
+      remember: false,
+      trust: "SHA256:jumpkey",
+      trustHost: "bastion.example",
+      trustPort: 2200,
+    });
+
+    await api.connect("c1");
+    expect(mock.lastCall("connect")).toMatchObject({ trust: null, trustHost: null, trustPort: null });
+  });
+});

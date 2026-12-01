@@ -50,6 +50,7 @@ async fn key_with_passphrase() {
     let opts = |secret: Option<String>, trust: Option<String>| ConnectOptions {
         secret,
         trust_fingerprint: trust,
+        trust_host: None,
         known_hosts: Some(known_hosts.clone()),
         known_certs: None,
     };

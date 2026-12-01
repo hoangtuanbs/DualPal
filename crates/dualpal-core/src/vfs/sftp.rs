@@ -38,9 +38,23 @@ pub struct SftpParams {
     pub auth: SshAuth,
     pub secret: Option<String>,
     pub trust_fingerprint: Option<String>,
+    /// Host and port of the server whose fingerprint the user confirmed. The
+    /// trust applies only to that hop, so a jump host's confirmed key is not
+    /// accepted for the target. `None` applies the trust to any hop.
+    pub trust_host: Option<(String, u16)>,
     pub known_hosts: Option<PathBuf>,
     /// Jump hosts to pass through, first hop first (empty means direct).
     pub jumps: Vec<JumpHost>,
+}
+
+/// Whether the confirmed fingerprint may be used for `host:port`. With no
+/// `trust_host` it applies to any hop; otherwise only to that exact server
+/// (host compared case-insensitively, ignoring surrounding spaces).
+pub fn trust_applies(trust_host: &Option<(String, u16)>, host: &str, port: u16) -> bool {
+    match trust_host {
+        None => true,
+        Some((h, p)) => *p == port && h.trim().eq_ignore_ascii_case(host.trim()),
+    }
 }
 
 impl SftpParams {
@@ -110,6 +124,7 @@ enum HostCheck {
 struct Client {
     host: String,
     port: u16,
+    /// The confirmed fingerprint, already limited to this hop by `connect_hop`.
     trust: Option<String>,
     known_hosts: Option<PathBuf>,
     outcome: Arc<StdMutex<Option<HostCheck>>>,
@@ -312,6 +327,7 @@ async fn open_live(p: &SftpParams) -> Result<Live> {
             &jump.host,
             jump.port,
             p.trust_fingerprint.clone(),
+            &p.trust_host,
             known_hosts.clone(),
         )
         .await?;
@@ -325,6 +341,7 @@ async fn open_live(p: &SftpParams) -> Result<Live> {
         &p.host,
         p.port,
         p.trust_fingerprint.clone(),
+        &p.trust_host,
         known_hosts,
     )
     .await?;
@@ -361,13 +378,14 @@ async fn connect_hop(
     host: &str,
     port: u16,
     trust: Option<String>,
+    trust_host: &Option<(String, u16)>,
     known_hosts: Option<PathBuf>,
 ) -> Result<Handle<Client>> {
     let outcome = Arc::new(StdMutex::new(None));
     let handler = Client {
         host: host.to_string(),
         port,
-        trust,
+        trust: trust.filter(|_| trust_applies(trust_host, host, port)),
         known_hosts,
         outcome: outcome.clone(),
     };
@@ -1247,6 +1265,21 @@ mod tests {
     }
 
     #[test]
+    fn trust_for_one_host_does_not_apply_to_another() {
+        let jump = Some(("jump.example.com".to_string(), 2222));
+        // The confirmed jump does not cover the target, even on the same sshd.
+        assert!(!trust_applies(&jump, "127.0.0.1", 22));
+        assert!(!trust_applies(&jump, "jump.example.com", 22));
+        assert!(!trust_applies(&jump, "other.example.com", 2222));
+        // Same host and port, ignoring case and surrounding spaces.
+        assert!(trust_applies(&jump, "jump.example.com", 2222));
+        assert!(trust_applies(&jump, "  JUMP.Example.COM ", 2222));
+        // No trust host: the old behaviour, applies to every hop.
+        assert!(trust_applies(&None, "127.0.0.1", 22));
+        assert!(trust_applies(&None, "jump.example.com", 2222));
+    }
+
+    #[test]
     /// CON-016
     fn host_field_accepts_user_at_host() {
         let p = |host: &str, user: &str| {
@@ -1257,6 +1290,7 @@ mod tests {
                 auth: SshAuth::Agent,
                 secret: None,
                 trust_fingerprint: None,
+                trust_host: None,
                 known_hosts: None,
                 jumps: Vec::new(),
             }

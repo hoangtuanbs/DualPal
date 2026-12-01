@@ -379,6 +379,7 @@ async fn sftp_backend_against_a_real_server() {
     let opts = |trust: Option<String>| ConnectOptions {
         secret: None,
         trust_fingerprint: trust,
+        trust_host: None,
         known_hosts: Some(known_hosts.clone()),
         known_certs: None,
     };
@@ -798,6 +799,7 @@ async fn ftp_round_trip(var: &str, security: dualpal_core::vfs::FtpSecurity) {
     let known = tmp.path().join("known_certificates.json");
     let opts = |trust: Option<String>| ConnectOptions {
         trust_fingerprint: trust,
+        trust_host: None,
         known_certs: Some(known.clone()),
         ..Default::default()
     };

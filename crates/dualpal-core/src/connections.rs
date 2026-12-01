@@ -380,6 +380,9 @@ pub struct ConnectOptions {
     /// SSH host key fingerprint the user has just confirmed. It is added to
     /// known_hosts when it matches the server's key.
     pub trust_fingerprint: Option<String>,
+    /// Host and port of the server that `trust_fingerprint` was confirmed for.
+    /// `None` applies the trust to every hop (older callers).
+    pub trust_host: Option<(String, u16)>,
     /// known_hosts file to use instead of ~/.ssh/known_hosts (tests).
     pub known_hosts: Option<PathBuf>,
     /// File of confirmed FTPS certificates to use instead of the default (tests).
@@ -417,6 +420,7 @@ pub async fn connect(
                     auth: auth.clone(),
                     secret,
                     trust_fingerprint: opts.trust_fingerprint,
+                    trust_host: opts.trust_host,
                     known_hosts: opts.known_hosts,
                     jumps: jumps.clone(),
                 },

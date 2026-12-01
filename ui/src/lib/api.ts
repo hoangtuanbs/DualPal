@@ -704,12 +704,25 @@ export const api = {
     invoke<ConnectionView>("save_connection", { connection, secret }),
   removeConnection: (id: string) => invoke<void>("remove_connection", { id }),
   reorderConnections: (ids: string[]) => invoke<void>("reorder_connections", { ids }),
-  connect: (id: string, opts: { secret?: string | null; remember?: boolean; trust?: string | null } = {}) =>
+  connect: (
+    id: string,
+    opts: {
+      secret?: string | null;
+      remember?: boolean;
+      trust?: string | null;
+      /** The host whose fingerprint `trust` confirms: the server, or a jump host. */
+      trustHost?: string | null;
+      /** The port of `trustHost`. */
+      trustPort?: number | null;
+    } = {},
+  ) =>
     invoke<{ location: Location; name: string }>("connect", {
       id,
       secret: opts.secret ?? null,
       remember: opts.remember ?? false,
       trust: opts.trust ?? null,
+      trustHost: opts.trustHost ?? null,
+      trustPort: opts.trustPort ?? null,
     }),
   disconnect: (id: string) => invoke<void>("disconnect", { id }),
   addConnectionFavorite: (id: string, favorite: RemoteFavorite) =>

@@ -166,7 +166,8 @@ pub struct Connected {
 
 /// Connect, register the file system and return the folder to open.
 /// `secret` is a password typed into a prompt; `remember` stores it.
-/// `trust` is a host key fingerprint the user has just accepted.
+/// `trust` is a host key fingerprint the user has just accepted, for the
+/// server at `trust_host` and `trust_port` (the jump host or the target).
 #[tauri::command]
 pub async fn connect(
     state: State<'_, AppState>,
@@ -174,7 +175,13 @@ pub async fn connect(
     secret: Option<String>,
     remember: bool,
     trust: Option<String>,
+    trust_host: Option<String>,
+    trust_port: Option<u16>,
 ) -> CmdResult<Connected> {
+    let trust_host = match (trust_host, trust_port) {
+        (Some(h), Some(p)) => Some((h, p)),
+        _ => None,
+    };
     let conn = state.connections.get(&id)?;
     let fs_id = conn.fs_id();
     if state.registry.get(&fs_id).is_ok() {
@@ -200,6 +207,7 @@ pub async fn connect(
         ConnectOptions {
             secret: secret.clone(),
             trust_fingerprint: trust,
+            trust_host,
             known_hosts: None,
             known_certs: None,
         },
