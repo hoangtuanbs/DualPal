@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { PaneState } from "./pane-state.svelte";
-import { archiveCrumbs, archiveStem, isArchiveName, isSingleCompressed, openArchives, releaseArchives, setShownLocations } from "./archives.svelte";
+import { archiveCrumbs, archiveStem, isArchiveName, isSingleCompressed, openArchive, openArchives, releaseArchives, setArchivePasswordPrompt, setShownLocations } from "./archives.svelte";
 import { defaultScenario, installMockBackend, tree, type MockHandle } from "../../tests/mock-backend";
 import type { Location } from "./api";
 
@@ -137,5 +137,39 @@ describe("UI-UNIT-020 entering and leaving archives", () => {
     expect(crumbs[2].loc).toEqual({ fs: "local", path: "/home/user" });
     expect(crumbs[3].loc).toEqual({ fs, path: "/" });
     expect(archiveCrumbs(HOME, outer)).toBeNull();
+  });
+});
+
+describe("UI-UNIT-021 password-protected archives", () => {
+  const LOCKED: Location = { fs: "local", path: "/home/user/locked.zip" };
+
+  beforeEach(() => {
+    const s = defaultScenario();
+    s.trees.local = tree({ "/home/user/": "", "/home/user/locked.zip": "zip-bytes" });
+    s.archives = { "/home/user/locked.zip": tree({ "/secret.txt": "shh" }) };
+    s.archivePasswords = { "/home/user/locked.zip": "open sesame" };
+    mock = installMockBackend(s);
+  });
+
+  it("asks for the password, again after a wrong one, and opens with the right one", async () => {
+    const asked: [string, boolean][] = [];
+    const answers = ["wrong", "open sesame"];
+    setArchivePasswordPrompt(async (name, wrong) => {
+      asked.push([name, wrong]);
+      return answers.shift() ?? null;
+    });
+    const a = await openArchive(LOCKED, "locked.zip");
+    expect(asked).toEqual([["locked.zip", false], ["locked.zip", true]]);
+    expect(openArchives.get(a.fsId)?.name).toBe("locked.zip");
+    // The password is sent with the request that opened it, and only there.
+    const sent = mock.calls("open_archive").map((c) => c.password);
+    expect(sent).toEqual([undefined, "wrong", "open sesame"]);
+  });
+
+  it("opens nothing when the person cancels the prompt", async () => {
+    setArchivePasswordPrompt(async () => null);
+    await expect(openArchive(LOCKED, "locked.zip")).rejects.toMatchObject({ kind: "cancelled" });
+    expect(openArchives.size).toBe(0);
+    expect(mock.calls("open_archive")).toHaveLength(1);
   });
 });

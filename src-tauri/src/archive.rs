@@ -35,13 +35,15 @@ struct ArchiveProgress {
 
 /// Open the archive at `location` as a read-only file system. An archive on
 /// a server is downloaded first; progress goes out as `archive-progress`
-/// events, and [`cancel_open_archive`] stops it.
+/// events, and [`cancel_open_archive`] stops it. `password` opens a
+/// password-protected archive; it is kept in memory only, never logged.
 #[tauri::command]
 pub async fn open_archive<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     location: Location,
     request: u64,
+    password: Option<String>,
 ) -> CmdResult<OpenedArchive> {
     use tauri::Emitter;
     let cancel = CancellationToken::new();
@@ -65,7 +67,10 @@ pub async fn open_archive<R: tauri::Runtime>(
             },
         );
     });
-    let result = state.archives.open(&location, &cancel, progress).await;
+    let result = state
+        .archives
+        .open_with_password(&location, &cancel, progress, password)
+        .await;
     state.archive_cancel.lock().unwrap().remove(&request);
     let fs = result?;
     Ok(OpenedArchive {

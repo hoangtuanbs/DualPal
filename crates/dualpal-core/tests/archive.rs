@@ -234,6 +234,16 @@ async fn open_local(
     path: &Path,
     scratch: &Path,
 ) -> dualpal_core::Result<Arc<dyn FileSystem>> {
+    open_with(registry, path, scratch, None).await
+}
+
+/// Open the archive at `path` with `password` (none: as [`open_local`]).
+async fn open_with(
+    registry: &Registry,
+    path: &Path,
+    scratch: &Path,
+    password: Option<&str>,
+) -> dualpal_core::Result<Arc<dyn FileSystem>> {
     let loc = Location::new(LocalFs::ID, path.to_string_lossy());
     let fs = open_archive(
         registry,
@@ -242,6 +252,7 @@ async fn open_local(
         scratch,
         &CancellationToken::new(),
         no_progress(),
+        password.map(str::to_string),
     )
     .await?;
     Ok(Arc::new(fs))
@@ -448,7 +459,7 @@ fn mark_encrypted(path: &Path) {
     std::fs::write(path, b).unwrap();
 }
 
-/// VFS-ARC-006: password-protected archives say so.
+/// VFS-ARC-006: password-protected archives ask for a password.
 #[tokio::test]
 async fn encrypted_archives_are_named_as_such() {
     let tmp = tempfile::tempdir().unwrap();
@@ -456,7 +467,7 @@ async fn encrypted_archives_are_named_as_such() {
     let zip = make(tmp.path(), "locked.zip", FILES, &[]);
     mark_encrypted(&zip);
     let e = open_local(&registry, &zip, tmp.path()).await.err().unwrap();
-    assert_eq!(e.kind(), "unsupported");
+    assert_eq!(e.kind(), "passwordRequired");
     assert!(e.to_string().contains(ENCRYPTED), "{e}");
 
     for encrypt_header in [true, false] {
@@ -476,6 +487,7 @@ async fn encrypted_archives_are_named_as_such() {
             .await
             .err()
             .unwrap();
+        assert_eq!(e.kind(), "passwordRequired", "header {encrypt_header}");
         assert!(
             e.to_string().contains(ENCRYPTED),
             "header {encrypt_header}: {e}"
@@ -893,7 +905,7 @@ async fn rar_details() {
     let path = tmp.path().join("locked.rar");
     std::fs::write(&path, bytes).unwrap();
     match open_local(&registry, &path, &tmp.path().join("scratch")).await {
-        Err(Error::Unsupported(m)) => assert_eq!(m, ENCRYPTED),
+        Err(Error::PasswordRequired(m)) => assert_eq!(m, ENCRYPTED),
         other => panic!("{:?}", other.map(|_| ())),
     }
 
@@ -908,4 +920,168 @@ async fn rar_details() {
         .unwrap();
     assert_eq!(names(&fs.list("/").await.unwrap()), ["a.txt"]);
     assert!(read_all(fs.as_ref(), "/a.txt").await.is_err());
+}
+
+// ---- passwords ---------------------------------------------------------------
+
+/// A zip of `files`, each encrypted with AES and `password`.
+fn make_zip_aes(path: &Path, files: &[(&str, &[u8])], password: &str) {
+    let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .with_aes_encryption(zip::AesMode::Aes256, password);
+    for (name, data) in files {
+        w.start_file(*name, opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+/// A 7z of `files`, encrypted with AES and `password`; `encrypt_header`
+/// also hides the file names.
+fn make_7z_aes(path: &Path, files: &[(&str, &[u8])], password: &str, encrypt_header: bool) {
+    use sevenz_rust2::{encoder_options::AesEncoderOptions, ArchiveEntry, ArchiveWriter};
+    use sevenz_rust2::{EncoderMethod, Password};
+    let mut w = ArchiveWriter::new(std::fs::File::create(path).unwrap()).unwrap();
+    w.set_content_methods(vec![
+        AesEncoderOptions::new(Password::from(password)).into(),
+        EncoderMethod::LZMA2.into(),
+    ]);
+    w.set_encrypt_header(encrypt_header);
+    for (name, data) in files {
+        w.push_archive_entry(ArchiveEntry::new_file(name), Some(*data))
+            .unwrap();
+    }
+    w.finish().unwrap();
+}
+
+/// Lists and reads back the files of [`FILES`] through `fs`.
+async fn check_contents(fs: &dyn FileSystem) {
+    assert_eq!(names(&fs.list("/").await.unwrap()), ["docs", "top.txt"]);
+    assert_eq!(
+        read_all(fs, "/docs/deep/b.txt").await.unwrap(),
+        b"bravo bravo"
+    );
+    assert_eq!(read_all(fs, "/top.txt").await.unwrap(), b"top level");
+}
+
+/// Asserts that `r` failed with `kind`, and that the error never shows the
+/// password `secret` that it was given.
+fn assert_error_kind<T>(r: dualpal_core::Result<T>, kind: &str) {
+    match r {
+        Ok(_) => panic!("expected {kind}, but the archive opened"),
+        Err(e) => {
+            assert_eq!(e.kind(), kind, "{e}");
+            assert!(!e.to_string().contains("hunter2"), "{e}");
+        }
+    }
+}
+
+/// A password-protected zip: no password and a wrong one are refused by
+/// kind, the right one lists and reads the files.
+#[tokio::test]
+async fn zip_password_opens_and_wrong_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Registry::with_local();
+    let path = tmp.path().join("locked.zip");
+    make_zip_aes(&path, FILES, "secret");
+    let scratch = tmp.path().join("scratch");
+
+    assert_error_kind(
+        open_with(&registry, &path, &scratch, None).await,
+        "passwordRequired",
+    );
+    assert_error_kind(
+        open_with(&registry, &path, &scratch, Some("hunter2")).await,
+        "wrongPassword",
+    );
+    let fs = open_with(&registry, &path, &scratch, Some("secret"))
+        .await
+        .unwrap();
+    check_contents(fs.as_ref()).await;
+    // The archive can be copied out of, as any other.
+    assert_eq!(fs.stat("/docs/a.txt").await.unwrap().size, 5);
+}
+
+/// Wrong and missing passwords for 7z, with the header encrypted (the
+/// names are hidden too) and not: the right password lists and reads.
+#[tokio::test]
+async fn sevenz_password_opens_and_wrong_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Registry::with_local();
+    for encrypt_header in [true, false] {
+        let path = tmp.path().join(format!("locked-{encrypt_header}.7z"));
+        make_7z_aes(&path, FILES, "secret", encrypt_header);
+        let scratch = tmp.path().join(format!("scratch-{encrypt_header}"));
+        let at = format!("header {encrypt_header}");
+
+        assert_error_kind(
+            open_with(&registry, &path, &scratch, None).await,
+            "passwordRequired",
+        );
+        assert_error_kind(
+            open_with(&registry, &path, &scratch, Some("hunter2")).await,
+            "wrongPassword",
+        );
+        let fs = open_with(&registry, &path, &scratch, Some("secret"))
+            .await
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+        check_contents(fs.as_ref()).await;
+    }
+}
+
+/// A RAR whose file is marked encrypted. No RAR writer is available and
+/// there is no encrypted RAR fixture, so only the plumbing is checked:
+/// without a password the archive is refused by kind, and with one it
+/// lists. The file's bytes are stored, not encrypted, so nothing here
+/// checks decryption or a wrong password.
+#[tokio::test]
+async fn rar_password_is_asked_for_and_passed_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Registry::with_local();
+    let mut bytes = b"Rar!\x1a\x07\x00".to_vec();
+    bytes.extend(rar_block(0x73, 0, &[0; 6]));
+    bytes.extend(rar_file("secret.txt", b"hidden", false, true, 6));
+    bytes.extend(rar_block(0x7B, 0x4000, &[]));
+    let path = tmp.path().join("locked.rar");
+    std::fs::write(&path, bytes).unwrap();
+    let scratch = tmp.path().join("scratch");
+
+    assert_error_kind(
+        open_with(&registry, &path, &scratch, None).await,
+        "passwordRequired",
+    );
+    let fs = open_with(&registry, &path, &scratch, Some("secret"))
+        .await
+        .unwrap();
+    assert_eq!(names(&fs.list("/").await.unwrap()), ["secret.txt"]);
+}
+
+/// A password given for an archive with no encrypted files is not needed
+/// and is ignored; the registry path ([`Archives`]) passes it on too.
+#[tokio::test]
+async fn passwords_reach_the_registry_and_plain_archives_ignore_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Arc::new(Registry::with_local());
+    let plain = make(tmp.path(), "plain.zip", FILES, &[]);
+    let fs = open_with(&registry, &plain, &tmp.path().join("s1"), Some("x"))
+        .await
+        .unwrap();
+    check_contents(fs.as_ref()).await;
+
+    let locked = tmp.path().join("locked.zip");
+    make_zip_aes(&locked, FILES, "secret");
+    let queue = dualpal_testkit::queue(registry.clone());
+    let archives = Archives::new(registry.clone(), queue, tmp.path().join("scratch"));
+    let loc = Location::new(LocalFs::ID, locked.to_string_lossy());
+    let cancel = CancellationToken::new();
+    assert_error_kind(
+        archives.open(&loc, &cancel, no_progress()).await,
+        "passwordRequired",
+    );
+    let fs = archives
+        .open_with_password(&loc, &cancel, no_progress(), Some("secret".into()))
+        .await
+        .unwrap();
+    check_contents(fs.as_ref()).await;
 }

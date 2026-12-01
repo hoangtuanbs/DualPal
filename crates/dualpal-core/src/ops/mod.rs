@@ -45,6 +45,21 @@ pub enum ConflictPolicy {
     Overwrite,
 }
 
+/// The archive format a [`Operation::Compress`] writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArchiveFormat {
+    /// A ZIP archive (`.zip`).
+    #[default]
+    #[serde(rename = "zip")]
+    Zip,
+    /// A 7z archive (`.7z`), LZMA2 compressed.
+    #[serde(rename = "7z")]
+    SevenZ,
+    /// A tar archive compressed with gzip (`.tar.gz`).
+    #[serde(rename = "tarGz")]
+    TarGz,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -70,10 +85,13 @@ pub enum Operation {
     Trash { targets: Vec<Location> },
     /// Delete files or folders permanently (recursively).
     Delete { targets: Vec<Location> },
-    /// Create a ZIP archive at `destination` holding the given items.
+    /// Create an archive at `destination` holding the given items. Older
+    /// queued operations without a `format` are ZIP archives.
     Compress {
         sources: Vec<Location>,
         destination: Location,
+        #[serde(default)]
+        format: ArchiveFormat,
     },
     /// Change Unix permission bits of one item.
     SetMode { location: Location, mode: u32 },
@@ -202,6 +220,7 @@ impl Operation {
             | Operation::Compress {
                 sources,
                 destination,
+                ..
             } => sources
                 .iter()
                 .chain(std::iter::once(destination))
@@ -256,6 +275,7 @@ impl Operation {
             Operation::Compress {
                 sources,
                 destination,
+                ..
             } => {
                 format!(
                     "Compress {} into {}",

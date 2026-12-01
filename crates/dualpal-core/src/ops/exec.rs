@@ -1,6 +1,6 @@
 //! Executors for each [`Operation`] kind.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -12,15 +12,15 @@ use uuid::Uuid;
 
 use super::limit::chunk_for;
 use super::{
-    ConflictPolicy, Control, FailedItem, Inner, ItemPair, Operation, OperationStatus, Progress,
-    TransferOptions, LIMIT_GLOBAL,
+    ArchiveFormat, ConflictPolicy, Control, FailedItem, Inner, ItemPair, Operation,
+    OperationStatus, Progress, TransferOptions, LIMIT_GLOBAL,
 };
 use crate::compare::{self, Side};
 use crate::error::{Error, Result};
 use crate::rename::RenameItem;
 use crate::sync::{SnapPair, SyncAction, SyncDone, SyncStep};
 use crate::vfs::{part_path, rename_over};
-use crate::vfs::{Entry, EntryKind, FileSystem, LocalFs, Location};
+use crate::vfs::{Entry, EntryKind, FileSystem, LocalFs, Location, Writer};
 
 const CHUNK: usize = 256 * 1024;
 /// Minimum time between progress broadcasts, so a fast copy of many small
@@ -106,7 +106,8 @@ pub(super) async fn run(
         Operation::Compress {
             sources,
             destination,
-        } => job.compress(sources, destination).await,
+            format,
+        } => job.compress(sources, destination, format).await,
         Operation::SetMode { location, mode } => job.set_mode(location, mode).await,
         Operation::CreateDir { location } => job.create_dir(location).await,
         Operation::Rename { location, new_name } => job.rename(location, new_name).await,
@@ -938,11 +939,12 @@ impl Job {
 
     // ---- compress -----------------------------------------------------------
 
-    async fn compress(&mut self, sources: Vec<Location>, dest: Location) -> Result<()> {
-        use async_zip::base::write::ZipFileWriter;
-        use async_zip::{Compression, ZipEntryBuilder};
-        use futures_lite::io::AsyncWriteExt as _;
-
+    async fn compress(
+        &mut self,
+        sources: Vec<Location>,
+        dest: Location,
+        format: ArchiveFormat,
+    ) -> Result<()> {
         let dst_fs = self.fs(&dest.fs)?;
         if dst_fs.exists(&dest.path).await? {
             return Err(Error::AlreadyExists(dest.path.clone()));
@@ -986,60 +988,13 @@ impl Job {
         };
         let writer = dst_fs.open_write(&part).await?;
         let result: Result<()> = async {
-            let zip_err = |e: async_zip::error::ZipError| Error::Io {
-                path: dest.path.clone(),
-                source: std::io::Error::other(e),
-            };
-            let mut zip = ZipFileWriter::with_tokio(writer);
-            for (fs, e, name) in &items {
-                self.check()?;
-                self.set_current(&e.path);
-                let mut builder = ZipEntryBuilder::new(
-                    name.clone().into(),
-                    if e.is_dir() {
-                        Compression::Stored
-                    } else {
-                        Compression::Deflate
-                    },
-                );
-                if let Some(ms) = e.modified_ms {
-                    builder = builder.last_modification_date(zip_date(ms));
+            match format {
+                ArchiveFormat::Zip => self.write_zip(writer, &items, &dest.path).await?,
+                _ => {
+                    self.write_archive(writer, format, items, &dest.path)
+                        .await?
                 }
-                if let Some(mode) = e.mode {
-                    builder = builder.unix_permissions(mode as u16);
-                }
-                if e.is_dir() {
-                    zip.write_entry_whole(builder, &[]).await.map_err(zip_err)?;
-                    continue;
-                }
-                let mut reader = fs.open_read(&e.path).await?;
-                let mut entry = zip.write_entry_stream(builder).await.map_err(zip_err)?;
-                let mut buf = vec![0u8; CHUNK];
-                loop {
-                    self.check()?;
-                    let n = reader
-                        .read(&mut buf)
-                        .await
-                        .map_err(|err| Error::io(&e.path, err))?;
-                    if n == 0 {
-                        break;
-                    }
-                    entry
-                        .write_all(&buf[..n])
-                        .await
-                        .map_err(|err| Error::io(&dest.path, err))?;
-                    self.prog().bytes_done += n as u64;
-                    self.emit(false);
-                }
-                entry.close().await.map_err(zip_err)?;
-                self.prog().files_done += 1;
             }
-            let mut inner = zip.close().await.map_err(zip_err)?.into_inner();
-            inner
-                .shutdown()
-                .await
-                .map_err(|err| Error::io(&dest.path, err))?;
-            drop(inner);
             if part != dest.path {
                 dst_fs.rename(&part, &dest.path).await?;
             }
@@ -1049,6 +1004,142 @@ impl Job {
         if result.is_err() {
             let _ = dst_fs.remove_file(&part).await; // don't leave a broken archive
         }
+        result
+    }
+
+    /// Writes the ZIP archive for `compress`, streaming into `writer`.
+    async fn write_zip(
+        &self,
+        writer: Writer,
+        items: &[(Fs, Entry, String)],
+        dest: &str,
+    ) -> Result<()> {
+        use async_zip::base::write::ZipFileWriter;
+        use async_zip::{Compression, ZipEntryBuilder};
+        use futures_lite::io::AsyncWriteExt as _;
+
+        let zip_err = |e: async_zip::error::ZipError| Error::Io {
+            path: dest.to_string(),
+            source: std::io::Error::other(e),
+        };
+        let mut zip = ZipFileWriter::with_tokio(writer);
+        for (fs, e, name) in items {
+            self.check()?;
+            self.set_current(&e.path);
+            let mut builder = ZipEntryBuilder::new(
+                name.clone().into(),
+                if e.is_dir() {
+                    Compression::Stored
+                } else {
+                    Compression::Deflate
+                },
+            );
+            if let Some(ms) = e.modified_ms {
+                builder = builder.last_modification_date(zip_date(ms));
+            }
+            if let Some(mode) = e.mode {
+                builder = builder.unix_permissions(mode as u16);
+            }
+            if e.is_dir() {
+                zip.write_entry_whole(builder, &[]).await.map_err(zip_err)?;
+                continue;
+            }
+            let mut reader = fs.open_read(&e.path).await?;
+            let mut entry = zip.write_entry_stream(builder).await.map_err(zip_err)?;
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                self.check()?;
+                let n = reader
+                    .read(&mut buf)
+                    .await
+                    .map_err(|err| Error::io(&e.path, err))?;
+                if n == 0 {
+                    break;
+                }
+                entry
+                    .write_all(&buf[..n])
+                    .await
+                    .map_err(|err| Error::io(dest, err))?;
+                self.prog().bytes_done += n as u64;
+                self.emit(false);
+            }
+            entry.close().await.map_err(zip_err)?;
+            self.prog().files_done += 1;
+        }
+        let mut inner = zip.close().await.map_err(zip_err)?.into_inner();
+        inner.shutdown().await.map_err(|err| Error::io(dest, err))?;
+        Ok(())
+    }
+
+    /// Writes a tar.gz or 7z archive for `compress`. The encoders read and
+    /// write synchronously, so they run on a blocking thread, which reads the
+    /// sources through the runtime and writes a local temporary file. That
+    /// file is then copied into `writer`.
+    async fn write_archive(
+        &self,
+        writer: Writer,
+        format: ArchiveFormat,
+        items: Vec<(Fs, Entry, String)>,
+        dest: &str,
+    ) -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!("dualpal-{}.archive", Uuid::new_v4()));
+        let bytes = Arc::new(AtomicU64::new(0));
+        let files = Arc::new(AtomicU64::new(0));
+        let job = EncodeJob {
+            items,
+            out: tmp.clone(),
+            format,
+            dest: dest.to_string(),
+            handle: tokio::runtime::Handle::current(),
+            cancel: self.cancel.clone(),
+            bytes: bytes.clone(),
+            files: files.clone(),
+        };
+        let mut task = tokio::task::spawn_blocking(move || encode(job));
+        let encoded = loop {
+            tokio::select! {
+                joined = &mut task => break joined,
+                _ = tokio::time::sleep(EMIT_INTERVAL) => {
+                    self.prog().bytes_done = bytes.load(Ordering::Relaxed);
+                    self.prog().files_done = files.load(Ordering::Relaxed);
+                    self.emit(false);
+                }
+            }
+        };
+        let result: Result<()> = async {
+            encoded.map_err(|e| Error::Io {
+                path: dest.to_string(),
+                source: std::io::Error::other(e),
+            })??;
+            self.prog().bytes_done = bytes.load(Ordering::Relaxed);
+            self.prog().files_done = files.load(Ordering::Relaxed);
+            let mut local = tokio::fs::File::open(&tmp)
+                .await
+                .map_err(|err| Error::io(dest, err))?;
+            let mut writer = writer;
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                self.check()?;
+                let n = local
+                    .read(&mut buf)
+                    .await
+                    .map_err(|err| Error::io(dest, err))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .await
+                    .map_err(|err| Error::io(dest, err))?;
+            }
+            writer
+                .shutdown()
+                .await
+                .map_err(|err| Error::io(dest, err))?;
+            Ok(())
+        }
+        .await;
+        let _ = std::fs::remove_file(&tmp);
         result
     }
 
@@ -1206,6 +1297,169 @@ fn check_name(dst_fs: &Fs, name: &str) -> Result<()> {
 
 /// ZIP timestamp. The format has no time zone and, by convention, stores
 /// local time — which is what unzip tools show.
+/// What a blocking archive encoder needs: the entries, the local file to
+/// write, and the runtime to read the sources through.
+struct EncodeJob {
+    items: Vec<(Fs, Entry, String)>,
+    out: std::path::PathBuf,
+    format: ArchiveFormat,
+    dest: String,
+    handle: tokio::runtime::Handle,
+    cancel: CancellationToken,
+    bytes: Arc<AtomicU64>,
+    files: Arc<AtomicU64>,
+}
+
+/// Runs on a blocking thread: writes the whole archive to `job.out`.
+fn encode(job: EncodeJob) -> Result<()> {
+    let result = match job.format {
+        ArchiveFormat::TarGz => write_tar_gz(&job),
+        ArchiveFormat::SevenZ => write_7z(&job),
+        ArchiveFormat::Zip => unreachable!("ZIP archives are streamed, not encoded here"),
+    };
+    match result {
+        Err(_) if job.cancel.is_cancelled() => Err(Error::Cancelled),
+        other => other,
+    }
+}
+
+impl EncodeJob {
+    fn check(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn io_err(&self, e: std::io::Error) -> Error {
+        Error::io(&self.dest, e)
+    }
+
+    /// Opens a source file for reading from the blocking thread.
+    fn open(&self, fs: &Fs, e: &Entry) -> Result<SourceReader> {
+        let reader = self.handle.block_on(fs.open_read(&e.path))?;
+        Ok(SourceReader {
+            reader,
+            handle: self.handle.clone(),
+            cancel: self.cancel.clone(),
+            bytes: self.bytes.clone(),
+        })
+    }
+}
+
+/// A synchronous `Read` over an async source file.
+struct SourceReader {
+    reader: crate::vfs::Reader,
+    handle: tokio::runtime::Handle,
+    cancel: CancellationToken,
+    bytes: Arc<AtomicU64>,
+}
+
+impl std::io::Read for SourceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        let n = self.handle.block_on(self.reader.read(buf))?;
+        self.bytes.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+fn write_tar_gz(job: &EncodeJob) -> Result<()> {
+    use std::io::Write as _;
+
+    let file = std::fs::File::create(&job.out).map_err(|e| job.io_err(e))?;
+    let gz = flate2::write::GzEncoder::new(
+        std::io::BufWriter::new(file),
+        flate2::Compression::default(),
+    );
+    let mut tar = tar::Builder::new(gz);
+    for (fs, e, name) in &job.items {
+        job.check()?;
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(
+            e.mode
+                .map_or(if e.is_dir() { 0o755 } else { 0o644 }, |m| m & 0o7777),
+        );
+        header.set_mtime(e.modified_ms.map_or(0, |ms| (ms / 1000).max(0) as u64));
+        if e.is_dir() {
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            tar.append_data(&mut header, name.trim_end_matches('/'), std::io::empty())
+                .map_err(|err| job.io_err(err))?;
+        } else {
+            let reader = job.open(fs, e)?;
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(e.size);
+            tar.append_data(&mut header, name, reader)
+                .map_err(|err| job.io_err(err))?;
+            job.files.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    tar.finish().map_err(|err| job.io_err(err))?;
+    let gz = tar.into_inner().map_err(|err| job.io_err(err))?;
+    let mut out = gz.finish().map_err(|err| job.io_err(err))?;
+    out.flush().map_err(|err| job.io_err(err))?;
+    Ok(())
+}
+
+fn write_7z(job: &EncodeJob) -> Result<()> {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let file = std::fs::File::create(&job.out).map_err(|e| job.io_err(e))?;
+    let sevenz_err = |e: sevenz_rust2::Error| Error::Io {
+        path: job.dest.clone(),
+        source: std::io::Error::other(e),
+    };
+    let mut archive = ArchiveWriter::new(std::io::BufWriter::new(file)).map_err(sevenz_err)?;
+    for (fs, e, name) in &job.items {
+        job.check()?;
+        let mut entry = if e.is_dir() {
+            ArchiveEntry::new_directory(name.trim_end_matches('/'))
+        } else {
+            ArchiveEntry::new_file(name)
+        };
+        if let Some(ms) = e.modified_ms {
+            if let Ok(t) =
+                sevenz_rust2::NtTime::try_from(UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64))
+            {
+                entry.last_modified_date = t;
+                entry.has_last_modified_date = true;
+            }
+        }
+        if let Some(mode) = e.mode {
+            // The Unix mode in the high 16 bits, as 7-Zip and p7zip store it.
+            let dir = if e.is_dir() { 0x10 } else { 0 };
+            entry.windows_attributes = ((mode & 0xffff) << 16) | 0x8000 | dir;
+            entry.has_windows_attributes = true;
+        }
+        if e.is_dir() {
+            archive
+                .push_archive_entry::<std::io::Empty>(entry, None)
+                .map_err(sevenz_err)?;
+            continue;
+        }
+        // Empty files carry no data stream, as 7-Zip writes them.
+        if e.size == 0 {
+            archive
+                .push_archive_entry::<std::io::Empty>(entry, None)
+                .map_err(sevenz_err)?;
+        } else {
+            let reader = job.open(fs, e)?;
+            archive
+                .push_archive_entry(entry, Some(reader))
+                .map_err(sevenz_err)?;
+        }
+        job.files.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut out = archive.finish().map_err(|err| job.io_err(err))?;
+    std::io::Write::flush(&mut out).map_err(|err| job.io_err(err))?;
+    Ok(())
+}
+
 fn zip_date(ms: i64) -> async_zip::ZipDateTime {
     use chrono::{Datelike, TimeZone, Timelike};
     let t = chrono::Local

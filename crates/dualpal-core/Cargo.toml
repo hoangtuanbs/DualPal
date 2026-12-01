@@ -47,13 +47,12 @@ tar.workspace = true
 flate2.workspace = true
 bzip2.workspace = true
 lzma-rust2.workspace = true
-sevenz-rust2.workspace = true
+sevenz-rust2 = { workspace = true, features = ["compress"] }
 ruzstd.workspace = true
 unrar_sys.workspace = true
 
 [dev-dependencies]
 # Writers for the archive tests.
-sevenz-rust2 = { workspace = true, features = ["compress"] }
 lzma-rust2 = { workspace = true, features = ["encoder"] }
 tokio = { workspace = true, features = ["test-util"] }
 opendal.workspace = true

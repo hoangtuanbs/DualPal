@@ -7,7 +7,7 @@
 // archives no pane shows any more (which removes their temporary files).
 
 import { SvelteMap } from "svelte/reactivity";
-import { api, type Location, type OpenedArchive } from "./api";
+import { api, errorKind, type Location, type OpenedArchive } from "./api";
 import { fsNames } from "./fs-names.svelte";
 
 /** Open archives, by file system id. */
@@ -47,8 +47,33 @@ export const opening = $state<{
 
 let nextRequest = 1;
 
-/** Open the archive file at `source` and remember it. */
+/** Asks for the password of the archive `name`; `wrong` after a wrong one.
+ *  Resolves to the password, or to null when the person cancels. Set by the app. */
+let askPassword: (name: string, wrong: boolean) => Promise<string | null> = async () => null;
+
+export function setArchivePasswordPrompt(f: (name: string, wrong: boolean) => Promise<string | null>) {
+  askPassword = f;
+}
+
+/** Open the archive file at `source` and remember it. When the archive is
+ *  password-protected, asks for the password and tries again, until it is
+ *  right or the person cancels (the error then has kind "cancelled"). */
 export async function openArchive(source: Location, name: string): Promise<OpenedArchive> {
+  let password: string | undefined;
+  for (;;) {
+    try {
+      return await openWith(source, name, password);
+    } catch (e) {
+      const kind = errorKind(e);
+      if (kind !== "passwordRequired" && kind !== "wrongPassword") throw e;
+      password = (await askPassword(name, kind === "wrongPassword")) ?? undefined;
+      if (password === undefined) throw { kind: "cancelled", message: "Cancelled" };
+    }
+  }
+}
+
+/** One attempt to open the archive, with `password` when given. */
+async function openWith(source: Location, name: string, password: string | undefined): Promise<OpenedArchive> {
   const request = nextRequest++;
   opening.current = { request, name, phase: null, done: 0, total: 0 };
   const unlisten = await api
@@ -57,7 +82,7 @@ export async function openArchive(source: Location, name: string): Promise<Opene
     })
     .catch(() => undefined);
   try {
-    const a = await api.openArchive(source, request);
+    const a = await api.openArchive(source, request, password);
     openArchives.set(a.fsId, a);
     fsNames[a.fsId] = a.name;
     return a;
