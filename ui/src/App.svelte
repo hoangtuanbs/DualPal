@@ -49,6 +49,8 @@
   import Insights from "./lib/Insights.svelte";
   import Icon from "./lib/Icon.svelte";
   import AboutDialog from "./lib/AboutDialog.svelte";
+  import PropertiesDialog from "./lib/PropertiesDialog.svelte";
+  import LinkDialog from "./lib/LinkDialog.svelte";
   import { emailSupport, openProjectPage } from "./lib/about";
   import UpdateBar from "./lib/UpdateBar.svelte";
   import Viewer from "./lib/viewer/Viewer.svelte";
@@ -164,6 +166,10 @@
     oncancel?: () => void;
   };
   let dialog = $state<DialogSpec | null>(null);
+  /** The item whose Properties dialog is open, and the pane's file system. */
+  let propertiesOf = $state<{ entry: Entry; fs: string; readOnly: boolean } | null>(null);
+  /** The New Symbolic Link dialog, for a link in this folder. */
+  let linkIn = $state<{ folder: Location; target: string } | null>(null);
   /** A master password prompt. Shown above every other window, including the
    *  server form, which may be waiting on it. */
   let passwordPrompt = $state<DialogSpec | null>(null);
@@ -968,6 +974,7 @@
       { id: "copy", group: "File", title: "Copy to Other Pane", run: () => transfer("copy") },
       { id: "move", group: "File", title: "Move to Other Pane", run: () => transfer("move") },
       { id: "newFolder", group: "File", title: "New Folder", run: newFolder },
+      { id: "newLink", group: "File", title: "New Symbolic Link", run: () => openLink() },
       { id: "rename", group: "File", title: "Rename", run: rename },
       { id: "multiRename", group: "File", title: "Multi Rename…", run: multiRename },
       { id: "view", group: "File", title: "View", run: viewFile },
@@ -1375,6 +1382,23 @@
     };
   }
 
+  /** Open the Properties dialog for one item of the active pane. */
+  function openProperties(entry: Entry) {
+    propertiesOf = {
+      entry,
+      fs: active.location?.fs ?? "local",
+      // Archive contents and search results can't be changed in place.
+      readOnly: active.inArchive || active.results != null,
+    };
+  }
+
+  /** Open the New Symbolic Link dialog in the active folder, pointing at `target`. */
+  function openLink(target = "") {
+    const loc = active.location;
+    if (!loc || active.results || readOnlyHere()) return;
+    linkIn = { folder: loc, target };
+  }
+
   function rename() {
     if (readOnlyHere()) return;
     // Several marked items: rename them together.
@@ -1506,6 +1530,12 @@
       ...(n === 2 && files.length === 2
         ? [{ label: "Compare Files", icon: "compare-files", shortcut: keyOf("compareFiles"), run: compareFiles }]
         : []),
+      ...(single
+        ? [
+            { label: "Create Link Here…", run: () => openLink(single.path) },
+            { label: "Properties…", run: () => openProperties(single) },
+          ]
+        : []),
       ...(single ? [{ label: "Show Info", icon: "info", shortcut: keyOf("info"), run: () => (showInspector = true) }] : []),
       "separator",
       { label: `Move${what} to Trash`, icon: "trash", shortcut: keyOf("trash"), run: trash },
@@ -1536,6 +1566,7 @@
   function folderMenu(): MenuItem[] {
     return [
       { label: "New Folder…", icon: "folder-plus", shortcut: keyOf("newFolder"), run: newFolder },
+      { label: "New Symbolic Link…", run: () => openLink() },
       { label: "Refresh", icon: "refresh", shortcut: keyOf("refresh"), run: () => active.refresh() },
       "separator",
       { label: "Select All", icon: "select", shortcut: keyOf("selectAll"), run: () => active.visible.forEach((it) => active.selected.add(it.path)) },
@@ -2000,6 +2031,33 @@
     </div>
   </div>
 </div>
+
+{#if propertiesOf}
+  {@const p = propertiesOf}
+  <PropertiesDialog
+    entry={p.entry}
+    fs={p.fs}
+    readOnly={p.readOnly}
+    onapply={(ops) => {
+      propertiesOf = null;
+      for (const op of ops) enqueue(op);
+    }}
+    oncancel={() => (propertiesOf = null)}
+  />
+{/if}
+
+{#if linkIn}
+  {@const l = linkIn}
+  <LinkDialog
+    folder={l.folder.path}
+    target={l.target}
+    onconfirm={(name, target) => {
+      linkIn = null;
+      enqueue({ type: "createSymlink", target, link: { fs: l.folder.fs, path: join(l.folder, name) } });
+    }}
+    oncancel={() => (linkIn = null)}
+  />
+{/if}
 
 {#if dialog}
   {@const d = dialog}

@@ -108,6 +108,12 @@ pub(super) async fn run(
             destination,
         } => job.compress(sources, destination).await,
         Operation::SetMode { location, mode } => job.set_mode(location, mode).await,
+        Operation::SetOwner { location, uid, gid } => job.set_owner(location, uid, gid).await,
+        Operation::SetModified {
+            location,
+            modified_ms,
+        } => job.set_modified(location, modified_ms).await,
+        Operation::CreateSymlink { target, link } => job.create_symlink(target, link).await,
         Operation::CreateDir { location } => job.create_dir(location).await,
         Operation::Rename { location, new_name } => job.rename(location, new_name).await,
         Operation::BatchRename { items } => job.batch_rename(items).await,
@@ -1056,6 +1062,34 @@ impl Job {
         self.prog().files_total = 1;
         self.set_current(&loc.path);
         self.fs(&loc.fs)?.set_mode(&loc.path, mode).await?;
+        self.prog().files_done = 1;
+        Ok(())
+    }
+
+    async fn set_owner(&mut self, loc: Location, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+        self.prog().files_total = 1;
+        self.set_current(&loc.path);
+        self.fs(&loc.fs)?.set_owner(&loc.path, uid, gid).await?;
+        self.prog().files_done = 1;
+        Ok(())
+    }
+
+    async fn set_modified(&mut self, loc: Location, modified_ms: i64) -> Result<()> {
+        self.prog().files_total = 1;
+        self.set_current(&loc.path);
+        self.fs(&loc.fs)?
+            .set_modified(&loc.path, modified_ms)
+            .await?;
+        self.prog().files_done = 1;
+        Ok(())
+    }
+
+    async fn create_symlink(&mut self, target: String, link: Location) -> Result<()> {
+        self.prog().files_total = 1;
+        self.set_current(&link.path);
+        self.fs(&link.fs)?
+            .create_symlink(&target, &link.path)
+            .await?;
         self.prog().files_done = 1;
         Ok(())
     }
