@@ -9,6 +9,7 @@
     type ActivityRecord,
     type Connection,
     type ConnectionView,
+    type ErrorInfo,
     type EditSession,
     type ConflictPolicy,
     type Favorite,
@@ -482,6 +483,14 @@
     return connectThen(c, (loc) => pane.open(path ? { fs: loc.fs, path } : loc), opts);
   }
 
+  /** The host a trust error is about, when it is a jump host on the way to the
+   *  server `c` (not the server itself); null when it is the server, or unknown. */
+  function viaJumpHost(c: ConnectionView, host: string | undefined): string | null {
+    if (!host || (c.endpoint.type !== "sftp" && c.endpoint.type !== "ftp")) return null;
+    const own = c.endpoint.host.trim().toLowerCase();
+    return host.trim().toLowerCase() === own ? null : host.trim();
+  }
+
   /** Connect, asking for what is needed, then run `after` with the start folder. */
   async function connectThen(
     c: ConnectionView,
@@ -508,7 +517,10 @@
       await after(r.location);
     } catch (e) {
       const kind = errorKind(e);
-      const fp = (e as { fingerprint?: string }).fingerprint;
+      const info = e as ErrorInfo;
+      const fp = info.fingerprint;
+      // A host-key error for a jump host names that host, not the server.
+      const jump = viaJumpHost(c, info.host);
       if (kind === "locked") {
         // Not awaited: this attempt ends here and a new one starts once unlocked.
         unlockSecrets().then((ok) => {
@@ -516,9 +528,10 @@
         });
       } else if (kind === "unknownHost" && fp) {
         dialog = {
-          title: `Trust ${c.name}?`,
-          message:
-            c.endpoint.type === "ftp"
+          title: jump ? `Trust jump host ${jump}?` : `Trust ${c.name}?`,
+          message: jump
+            ? `This jump host is on the way to ${c.name}. Check its fingerprint before you trust it.\n\nIts key fingerprint is ${fp}. It will be added to ~/.ssh/known_hosts.`
+            : c.endpoint.type === "ftp"
               ? `This server's certificate is not signed by an authority your computer trusts, which is normal for routers and NAS boxes. Check that its fingerprint is\n\n${fp}\n\nbefore you continue. Dual Pal will remember it for this server.`
               : `Dual Pal has not connected to this server before. Check that its key fingerprint is ${fp} before you continue. It will be added to ~/.ssh/known_hosts.`,
           confirmLabel: "Trust and connect",
@@ -527,13 +540,14 @@
       } else if (kind === "hostKeyChanged" && fp) {
         // Never accepted silently: the user sees both fingerprints and must
         // choose to replace the recorded one. Cancel leaves it as it was.
-        const prev = (e as { previousFingerprint?: string }).previousFingerprint;
+        const prev = info.previousFingerprint;
         const what = c.endpoint.type === "ftp" ? "certificate" : "host key";
         const where = c.endpoint.type === "ftp" ? "Dual Pal" : "~/.ssh/known_hosts";
         dialog = {
-          title: `${c.name}'s ${what} has changed`,
+          title: jump ? `Jump host ${jump}'s ${what} has changed` : `${c.name}'s ${what} has changed`,
           message:
-            `The server now presents a different ${what} than the one recorded for it. ` +
+            (jump ? `This jump host is on the way to ${c.name}. It now presents` : `The server now presents`) +
+            ` a different ${what} than the one recorded for it. ` +
             `This happens when the server was reinstalled or its keys were regenerated, but it can also mean someone is intercepting the connection.\n\n` +
             (prev ? `Recorded:  ${prev}\n` : "") +
             `Now:  ${fp}\n\n` +

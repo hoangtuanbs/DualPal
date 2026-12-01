@@ -154,8 +154,8 @@ describe("UI-CMP-005 ConnectionDialog ssh config", () => {
   it("picking a host from ~/.ssh/config fills the fields", async () => {
     const user = userEvent.setup();
     backend([
-      { alias: "build", hostName: "10.0.0.5", user: "deploy", port: 2222, identityFile: "~/.ssh/build_key", jumps: [] },
-      { alias: "nas", hostName: "nas.local", user: null, port: null, identityFile: null, jumps: [] },
+      { alias: "build", hostName: "10.0.0.5", user: "deploy", port: 2222, identityFile: "~/.ssh/build_key", jumps: [], jumpsError: null },
+      { alias: "nas", hostName: "nas.local", user: null, port: null, identityFile: null, jumps: [], jumpsError: null },
     ]);
     setup();
     const pick = await screen.findByLabelText("From ~/.ssh/config");
@@ -175,7 +175,7 @@ describe("UI-CMP-005 ConnectionDialog ssh config", () => {
   });
 
   it("is not offered when editing an existing server", async () => {
-    backend([{ alias: "build", hostName: "10.0.0.5", user: null, port: null, identityFile: null, jumps: [] }]);
+    backend([{ alias: "build", hostName: "10.0.0.5", user: null, port: null, identityFile: null, jumps: [], jumpsError: null }]);
     setup({
       id: "c1",
       name: "x",
@@ -199,8 +199,9 @@ describe("SFTP jump host field", () => {
         port: null,
         identityFile: null,
         jumps: [{ host: "bastion.example", port: 2200, user: "ops", auth: { method: "agent" } }],
+        jumpsError: null,
       },
-      { alias: "nas", hostName: "nas.local", user: null, port: null, identityFile: null, jumps: [] },
+      { alias: "nas", hostName: "nas.local", user: null, port: null, identityFile: null, jumps: [], jumpsError: null },
     ]);
     setup();
     const pick = await screen.findByLabelText("From ~/.ssh/config");
@@ -255,6 +256,53 @@ describe("SFTP jump host field", () => {
     await user.clear(screen.getByLabelText("Jump host"));
     await user.type(screen.getByLabelText("Jump host"), "none");
     expect(screen.queryByText("Jump host must look like user@host or host:port")).toBeNull();
+  });
+
+  it("one malformed entry among good ones blocks save, so no hop is dropped", async () => {
+    const user = userEvent.setup();
+    const be = backend();
+    const p = setup();
+    await user.type(screen.getByPlaceholderText("example.com"), "build.example");
+    await user.type(screen.getByLabelText("Jump host"), "bastion, bad host");
+    expect(screen.getByText("Jump host must look like user@host or host:port")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: "Connect" }));
+    expect(be.saves()).toEqual([]);
+    expect(p.onsave).not.toHaveBeenCalled();
+    // Fixing the bad entry makes the field valid again.
+    await user.clear(screen.getByLabelText("Jump host"));
+    await user.type(screen.getByLabelText("Jump host"), "bastion, carol@gw:2222");
+    expect(screen.queryByText("Jump host must look like user@host or host:port")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(p.onsave).toHaveBeenCalledTimes(1));
+    expect(be.saves()[0].connection.endpoint.jumps).toEqual([
+      { host: "bastion", port: 22, user: "", auth: { method: "agent" } },
+      { host: "gw", port: 2222, user: "carol", auth: { method: "agent" } },
+    ]);
+  });
+
+  it("an ssh config ProxyJump that cannot be read is not filled in, and a warning says so", async () => {
+    const user = userEvent.setup();
+    const be = backend([
+      { alias: "behind", hostName: "10.0.0.9", user: null, port: null, identityFile: null, jumps: [], jumpsError: "unsupported ProxyJump syntax" },
+      { alias: "nas", hostName: "nas.local", user: null, port: null, identityFile: null, jumps: [], jumpsError: null },
+    ]);
+    const p = setup();
+    const pick = await screen.findByLabelText("From ~/.ssh/config");
+    await user.selectOptions(pick, "behind");
+    expect(screen.getByLabelText("Jump host")).toHaveValue("");
+    expect(
+      screen.getByText("~/.ssh/config has a ProxyJump that can't be read: unsupported ProxyJump syntax. Enter jump hosts here."),
+    ).toBeInTheDocument();
+    // The server itself still fills in; saving sends no jump hosts.
+    expect(screen.getByPlaceholderText("example.com")).toHaveValue("10.0.0.9");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(p.onsave).toHaveBeenCalledTimes(1));
+    expect(Object.keys(be.saves()[0].connection.endpoint)).not.toContain("jumps");
+
+    // Picking a host without a problem clears the warning.
+    await user.selectOptions(pick, "nas");
+    expect(screen.queryByText(/can't be read/)).toBeNull();
   });
 
   it("editing prefills the field and keeps the key file of a saved jump host", async () => {

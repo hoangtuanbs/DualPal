@@ -41,22 +41,28 @@ function parseEntry(entry: string): JumpHost | null {
   return { host, port, user, auth: { method: "agent" } };
 }
 
+/** The result of parsing the field: the hops, or the first entry that is malformed. */
+export type JumpParse = { ok: true; jumps: JumpHost[] } | { ok: false; bad: string };
+
 /**
- * Parses the field. Empty text and "none" give []. Malformed entries are
- * skipped, so text whose entries are all malformed also gives [] (the dialog
- * tells those apart from "none" itself).
+ * Parses the field. Empty text and "none" give no hops. Any non-empty entry
+ * that is malformed makes the whole field invalid: a chain with a hop dropped
+ * would connect somewhere the user did not ask for.
  */
-export function parseJumpHosts(text: string): JumpHost[] {
+export function parseJumpHosts(text: string): JumpParse {
   const t = text.trim();
-  if (t === "" || t.toLowerCase() === "none") return [];
-  const out: JumpHost[] = [];
+  if (t === "" || t.toLowerCase() === "none") return { ok: true, jumps: [] };
+  const jumps: JumpHost[] = [];
   for (const raw of t.split(",")) {
     const entry = raw.trim();
     if (!entry) continue;
     const j = parseEntry(entry);
-    if (j) out.push(j);
+    if (!j) return { ok: false, bad: entry };
+    jumps.push(j);
   }
-  return out;
+  // Only separators, such as " , ,": not "none", and no hop either.
+  if (jumps.length === 0) return { ok: false, bad: t };
+  return { ok: true, jumps };
 }
 
 /** Renders jump hosts as the field shows them: user@host:port, without the

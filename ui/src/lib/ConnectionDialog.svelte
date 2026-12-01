@@ -99,13 +99,12 @@
   let jumpText = $state(formatJumpHosts(sftp0?.jumps ?? []));
   /** The jump hosts this dialog started with (saved or from ~/.ssh/config): their key files are kept. */
   let knownJumps = $state<JumpHost[]>(sftp0?.jumps ?? []);
+  /** Set when the picked ~/.ssh/config host has a ProxyJump that could not be read. */
+  let jumpsWarning = $state<string | null>(null);
   const JUMP_ERROR = "Jump host must look like user@host or host:port";
-  const jumpInvalid = $derived(
-    type === "sftp" &&
-      jumpText.trim() !== "" &&
-      jumpText.trim().toLowerCase() !== "none" &&
-      parseJumpHosts(jumpText).length === 0,
-  );
+  const jumpParse = $derived(parseJumpHosts(jumpText));
+  // Any malformed entry makes the whole field invalid: save never sends a shorter chain.
+  const jumpInvalid = $derived(type === "sftp" && !jumpParse.ok);
   // S3
   let bucket = $state(s30?.bucket ?? "");
   let region = $state(s30?.region ?? "us-east-1");
@@ -148,8 +147,13 @@
     host = h.hostName;
     if (h.user) user = h.user;
     port = h.port ?? 22;
-    knownJumps = h.jumps ?? [];
+    // A ProxyJump that could not be read is not filled in: the user types the hops.
+    const jumpsError = h.jumpsError ?? null;
+    knownJumps = jumpsError ? [] : (h.jumps ?? []);
     jumpText = formatJumpHosts(knownJumps);
+    jumpsWarning = jumpsError
+      ? `~/.ssh/config has a ProxyJump that can't be read: ${jumpsError}. Enter jump hosts here.`
+      : null;
     if (h.identityFile) {
       method = "keyFile";
       keyPath = h.identityFile;
@@ -162,7 +166,8 @@
     if (type === "sftp" || type === "ftp") splitUserHost();
     const fallbackName =
       type === "s3" ? bucket.trim() : type === "webDav" ? url.trim().replace(/^https?:\/\//i, "").split("/")[0] : host.trim();
-    const jumps = type === "sftp" ? keepJumpAuth(parseJumpHosts(jumpText), knownJumps) : [];
+    // Only reached with a valid field: save is blocked while jumpInvalid.
+    const jumps = type === "sftp" && jumpParse.ok ? keepJumpAuth(jumpParse.jumps, knownJumps) : [];
     return {
       id: start?.id ?? "",
       name: name.trim() || fallbackName,
@@ -299,9 +304,11 @@
       </label>
       {#if jumpInvalid}
         <p class="field-error">{JUMP_ERROR}</p>
+      {:else if jumpsWarning}
+        <p class="hint" role="status">{jumpsWarning}</p>
       {:else}
         <p class="hint">
-          Used like ssh's ProxyJump. Enter one or more hosts, separated by commas. Only SSH key or agent sign-in works on jump hosts.
+          Used like ssh's ProxyJump. Enter one or more hosts, separated by commas. Only SSH key or agent sign-in works on jump hosts. Without user@, a jump host uses your user name on this computer.
         </p>
       {/if}
     {/if}

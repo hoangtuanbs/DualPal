@@ -178,6 +178,10 @@ export interface ErrorInfo {
   fingerprint?: string;
   /** The fingerprint recorded before, for `hostKeyChanged`, when it could be read. */
   previousFingerprint?: string;
+  /** The host whose key is in question: the server, or a jump host on the way to it. */
+  host?: string;
+  /** The port of `host`. */
+  port?: number;
 }
 
 export interface Progress {
@@ -324,6 +328,8 @@ export interface SshConfigHost {
   identityFile: string | null;
   /** ProxyJump hosts from the config; empty when there are none. */
   jumps: JumpHost[];
+  /** Why the ProxyJump in the config could not be read; null when it could (or there is none). */
+  jumpsError: string | null;
 }
 
 export type EditStatus = "watching" | "uploading" | "uploaded" | "failed" | "conflict" | "stopped";
