@@ -58,6 +58,8 @@ pub struct AppState {
     pub start_paths: Mutex<HashMap<String, String>>,
     /// Downloaded copies of remote files for previews and compare apps.
     pub preview_dir: PathBuf,
+    /// Remote files staged for drag-out to other apps.
+    pub drag_dir: PathBuf,
     pub sync: Arc<SyncEngine>,
     pub live: Arc<LiveSync>,
     pub sync_favorites: SyncFavorites,
@@ -99,6 +101,9 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
     let preview_dir = cache_dir.join("preview");
     // Previews are only useful for one run of the app.
     let _ = std::fs::remove_dir_all(&preview_dir);
+    // Staged drag copies are only needed while the drag is in progress.
+    let drag_dir = cache_dir.join("drag");
+    let _ = std::fs::remove_dir_all(&drag_dir);
     // Kept across runs: copies holding saves that never reached the server
     // come back as sessions to upload.
     let edits_dir = data_dir.join("edits");
@@ -141,6 +146,7 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
         editor,
         start_paths: Mutex::new(HashMap::new()),
         preview_dir,
+        drag_dir,
         sync,
         live,
         sync_favorites,

@@ -24,6 +24,7 @@
     onfocus,
     oncontext,
     ondrop,
+    onnotice,
     search,
   }: {
     group: PaneGroup;
@@ -35,6 +36,8 @@
     oncontext: (x: number, y: number, entry: Entry | null) => void;
     /** Dragged items let go over a folder. */
     ondrop: (items: Entry[], from: Location, target: DropTarget, move: boolean) => void;
+    /** A short message for the user, e.g. why a drag out of the app failed. */
+    onnotice: (message: string) => void;
     /** The Find dialog's search, whose results a pane may be showing. */
     search?: FindSession;
   } = $props();
@@ -197,7 +200,7 @@
       const { items, source } = drag;
       stopListening();
       endDrag();
-      if (source) void startNativeDrag(items, source);
+      if (source) void startNativeDrag(items, source, onnotice);
       return;
     }
     drag.move = e.shiftKey;
