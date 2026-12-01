@@ -1,7 +1,8 @@
 /** The last session: open tabs with their folders and view settings, and the
  *  window layout, saved while the app runs and restored at the next launch. */
 
-import { api, type Entry, type Location } from "./api";
+import { api, type Entry, type Location, type OpenedArchive } from "./api";
+import { closeArchive, isArchiveFs, openArchive, openArchives } from "./archives.svelte";
 import { PaneGroup, PaneState, type SortKey, type ViewMode } from "./pane-state.svelte";
 import { clampSplit } from "./split";
 
@@ -11,8 +12,22 @@ export const MAX_TABS = 50;
 /** Changes are written this long after the last one, so a burst of steps is one save. */
 export const SESSION_SAVE_DELAY_MS = 400;
 
+/** Where a tab inside an archive was: the archive file, then the archives
+ *  inside it on the way down (a zip in a zip), each a path in the one before. */
+export interface SessionArchive {
+  source: Location;
+  nested: string[];
+}
+
+/** The file system a saved location inside an archive has. Archive ids are
+ *  only good while the app runs, so the archive is opened again on restore. */
+export const ARCHIVE_FS = "archive";
+
 export interface SessionTab {
+  /** Inside an archive, `fs` is `ARCHIVE_FS` and `path` is the folder in it. */
   location: Location;
+  /** The archive holding `location`, when the tab was inside one. */
+  archive?: SessionArchive;
   view: ViewMode;
   showHidden: boolean;
   sortKey: SortKey;
@@ -53,12 +68,28 @@ function parseLocation(v: unknown): Location | null {
   return { fs: v.fs, path: v.path };
 }
 
+function parseArchive(v: unknown): SessionArchive | null {
+  if (!isObject(v)) return null;
+  const source = parseLocation(v.source);
+  if (!source || isArchiveFs(source.fs) || source.fs === ARCHIVE_FS) return null;
+  const nested = Array.isArray(v.nested) ? v.nested : [];
+  if (!nested.every((n) => typeof n === "string" && n)) return null;
+  return { source, nested: nested as string[] };
+}
+
 function parseTab(v: unknown): SessionTab | null {
   if (!isObject(v)) return null;
   const location = parseLocation(v.location);
   if (!location) return null;
+  let archive: SessionArchive | null = null;
+  if (location.fs === ARCHIVE_FS || isArchiveFs(location.fs) || v.archive !== undefined) {
+    archive = parseArchive(v.archive);
+    if (!archive) return null;
+    location.fs = ARCHIVE_FS;
+  }
   return {
     location,
+    ...(archive ? { archive } : {}),
     view: VIEWS.includes(v.view as ViewMode) ? (v.view as ViewMode) : "list",
     showHidden: v.showHidden === true,
     sortKey: SORT_KEYS.includes(v.sortKey as SortKey) ? (v.sortKey as SortKey) : "name",
@@ -96,14 +127,31 @@ export function parseSession(raw: unknown): Session | null {
   };
 }
 
+/** The archive files that lead to archive file system `fsId`, outermost
+ *  first; null when one of them is not known. */
+function archiveOf(fsId: string): SessionArchive | null {
+  const paths: string[] = [];
+  let fs = fsId;
+  for (let depth = 0; isArchiveFs(fs); depth++) {
+    const a = openArchives.get(fs);
+    if (!a || depth >= 64) return null;
+    paths.unshift(a.source.path);
+    fs = a.source.fs;
+  }
+  return { source: { fs, path: paths[0] }, nested: paths.slice(1) };
+}
+
 function captureSide(group: PaneGroup): SessionSide {
   const tabs: SessionTab[] = [];
   let index = 0;
   group.tabs.forEach((p, i) => {
     if (!p.location || tabs.length >= MAX_TABS) return;
+    const archive = isArchiveFs(p.location.fs) ? archiveOf(p.location.fs) : undefined;
+    if (archive === null) return;
     if (i <= group.index) index = tabs.length;
     tabs.push({
-      location: { fs: p.location.fs, path: p.location.path },
+      location: { fs: archive ? ARCHIVE_FS : p.location.fs, path: p.location.path },
+      ...(archive ? { archive } : {}),
       view: p.view,
       showHidden: p.showHidden,
       sortKey: p.sortKey,
@@ -125,12 +173,85 @@ export function captureSession(groups: readonly PaneGroup[], layout: SessionLayo
   };
 }
 
+/** Archives opened again while restoring a session, so tabs inside the same
+ *  archive share it. `release` closes the ones no restored tab ended up in. */
+export class RestoredArchives {
+  private opened = new Map<string, Promise<OpenedArchive>>();
+
+  open(source: Location): Promise<OpenedArchive> {
+    const key = JSON.stringify([source.fs, source.path]);
+    let a = this.opened.get(key);
+    if (!a) {
+      const name = source.path.split("/").filter(Boolean).pop() ?? source.path;
+      a = openArchive(source, name);
+      this.opened.set(key, a);
+    }
+    return a;
+  }
+
+  /** Close the archives opened here that no pane of `groups` shows. */
+  async release(groups: readonly PaneGroup[]): Promise<void> {
+    const used = new Set<string>();
+    for (const g of groups) {
+      for (const p of g.tabs) {
+        let fs = p.location?.fs;
+        while (fs && openArchives.has(fs) && !used.has(fs)) {
+          used.add(fs);
+          fs = openArchives.get(fs)!.source.fs;
+        }
+      }
+    }
+    const all = await Promise.allSettled(this.opened.values());
+    for (const r of all) if (r.status === "fulfilled" && !used.has(r.value.fsId)) closeArchive(r.value.fsId);
+    this.opened.clear();
+  }
+}
+
+/** Open a saved tab inside an archive: open the archive (and the ones inside
+ *  it) again, then the folder in it. A folder that is gone opens the nearest
+ *  one above it; an archive that is gone or can't be opened shows the folder
+ *  holding it, with the archive under the cursor when it is still there. */
+async function openSavedArchive(pane: PaneState, tab: SessionTab, archives: RestoredArchives): Promise<boolean> {
+  const { source, nested } = tab.archive!;
+  let file: Location = source;
+  let holder: Location | null = null; // the archive holding `file`
+  for (let i = 0; ; i++) {
+    let fsId: string;
+    try {
+      fsId = (await archives.open(file)).fsId;
+    } catch {
+      if (!holder) return openSaved(pane, file);
+      const parent = await api.parentLocation(file).catch(() => null);
+      return openNearest(pane, parent ?? holder, baseName(file.path));
+    }
+    if (i === nested.length) return openNearest(pane, { fs: fsId, path: tab.location.path || "/" });
+    holder = { fs: fsId, path: "/" };
+    file = { fs: fsId, path: nested[i] };
+  }
+}
+
+const baseName = (path: string) => path.split("/").filter(Boolean).pop() ?? "";
+
+/** Open `loc` in `pane`, or the nearest folder above it that exists, with
+ *  `focusName` under the cursor if given. */
+async function openNearest(pane: PaneState, loc: Location, focusName?: string): Promise<boolean> {
+  await pane.open(loc, { record: false, focusName });
+  if (pane.location) return true;
+  return openParent(pane, loc);
+}
+
 /** Open `loc` in `pane`. A local folder that is gone opens the nearest
  *  folder above it that still exists. False when nothing could be opened. */
 async function openSaved(pane: PaneState, loc: Location): Promise<boolean> {
   await pane.open(loc, { record: false });
   if (pane.location) return true;
   if (loc.fs !== "local") return false; // a server that is not connected yet
+  return openParent(pane, loc);
+}
+
+/** Open the nearest folder above `loc` that can be listed, with the step
+ *  towards `loc` under the cursor. */
+async function openParent(pane: PaneState, loc: Location): Promise<boolean> {
   let at = loc;
   for (let depth = 0; depth < 64; depth++) {
     const parent = await api.parentLocation(at).catch(() => null);
@@ -142,7 +263,7 @@ async function openSaved(pane: PaneState, loc: Location): Promise<boolean> {
       at = parent;
       continue;
     }
-    await pane.open(parent, { record: false, entries });
+    await pane.open(parent, { record: false, entries, focusName: baseName(at.path) });
     return pane.location !== null;
   }
   return false;
@@ -151,7 +272,12 @@ async function openSaved(pane: PaneState, loc: Location): Promise<boolean> {
 /** Put the saved tabs back on one side. Tabs that cannot be opened (a server
  *  that is not connected, a drive that is gone) are left out; a side left
  *  without tabs shows `fallback`. */
-export async function restoreSide(group: PaneGroup, side: SessionSide | undefined, fallback: Location): Promise<void> {
+export async function restoreSide(
+  group: PaneGroup,
+  side: SessionSide | undefined,
+  fallback: Location,
+  archives: RestoredArchives = new RestoredArchives(),
+): Promise<void> {
   const saved = side?.tabs ?? [];
   const panes = saved.map((t) => {
     const p = new PaneState();
@@ -161,7 +287,9 @@ export async function restoreSide(group: PaneGroup, side: SessionSide | undefine
     p.sortAsc = t.sortAsc;
     return p;
   });
-  const opened = await Promise.all(panes.map((p, i) => openSaved(p, saved[i].location)));
+  const opened = await Promise.all(
+    panes.map((p, i) => (saved[i].archive ? openSavedArchive(p, saved[i], archives) : openSaved(p, saved[i].location))),
+  );
   const kept: PaneState[] = [];
   let index = 0;
   panes.forEach((p, i) => {
@@ -188,7 +316,9 @@ export async function restoreSide(group: PaneGroup, side: SessionSide | undefine
 
 /** Restore both sides from `session`, or open `fallback` on both without one. */
 export async function restoreSides(groups: readonly PaneGroup[], session: Session | null, fallback: Location): Promise<void> {
-  await Promise.all(groups.map((g, i) => restoreSide(g, session?.sides[i], fallback)));
+  const archives = new RestoredArchives();
+  await Promise.all(groups.map((g, i) => restoreSide(g, session?.sides[i], fallback, archives)));
+  await archives.release(groups);
 }
 
 /** Saves sessions a short while after the last change, skipping ones that

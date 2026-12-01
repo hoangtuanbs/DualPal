@@ -1,0 +1,48 @@
+# Manual DeepSeek code review of one or more pull requests.
+# Needs the repository secret DEEPSEEK_API_KEY (Settings > Secrets and variables > Actions).
+# Runs only when started by hand (Actions > DeepSeek review > Run workflow).
+name: DeepSeek review
+
+on:
+  workflow_dispatch:
+    inputs:
+      prs:
+        description: "PR numbers to review, separated by spaces (e.g. 57 58 59 60)"
+        required: true
+      model:
+        description: "DeepSeek model id"
+        required: true
+        default: "deepseek-v4-flash"
+      comment:
+        description: "Also post each review as a comment on its PR"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - name: Run DeepSeek review
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PRS: ${{ inputs.prs }}
+          MODEL: ${{ inputs.model }}
+          POST_COMMENT: ${{ inputs.comment }}
+          OUT_DIR: ${{ runner.temp }}/deepseek-review
+        run: python3 .github/scripts/deepseek_review.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deepseek-review
+          path: ${{ runner.temp }}/deepseek-review
+          if-no-files-found: ignore
