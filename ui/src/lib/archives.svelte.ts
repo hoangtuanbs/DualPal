@@ -7,7 +7,7 @@
 // archives no pane shows any more (which removes their temporary files).
 
 import { SvelteMap } from "svelte/reactivity";
-import { api, type Location, type OpenedArchive } from "./api";
+import { api, errorKind, type Location, type OpenedArchive } from "./api";
 import { fsNames } from "./fs-names.svelte";
 
 /** Open archives, by file system id. */
@@ -47,9 +47,52 @@ export const opening = $state<{
 
 let nextRequest = 1;
 
-/** Open the archive file at `source` and remember it. */
+/** Asks for the password of the archive `name`; `wrong` after a wrong one.
+ *  Resolves to the password, or to null when the person cancels. Set by the app. */
+let askPassword: (name: string, wrong: boolean) => Promise<string | null> = async () => null;
+
+export function setArchivePasswordPrompt(f: (name: string, wrong: boolean) => Promise<string | null>) {
+  askPassword = f;
+}
+
+/** Prompts are shown one at a time: each waits for the prompts asked before
+ *  it, so a prompt is never replaced while its caller still waits for it. */
+let promptQueue: Promise<unknown> = Promise.resolve();
+
+function askQueued(name: string, wrong: boolean): Promise<string | null> {
+  const run = promptQueue.then(() => askPassword(name, wrong));
+  promptQueue = run.catch(() => null);
+  return run;
+}
+
+/** Open the archive file at `source` and remember it. When the archive is
+ *  password-protected, asks for the password and tries again, until it is
+ *  right or the person cancels (the error then has kind "cancelled"). */
 export async function openArchive(source: Location, name: string): Promise<OpenedArchive> {
+  // One request id for every attempt: the backend keeps the download under it
+  // while the prompt is open, so a retry reuses it instead of downloading again.
   const request = nextRequest++;
+  let password: string | undefined;
+  for (;;) {
+    try {
+      return await openWith(source, name, request, password);
+    } catch (e) {
+      const kind = errorKind(e);
+      if (kind !== "passwordRequired" && kind !== "wrongPassword") {
+        api.cancelOpenArchive(request).catch(() => {});
+        throw e;
+      }
+      password = (await askQueued(name, kind === "wrongPassword")) ?? undefined;
+      if (password === undefined) {
+        api.cancelOpenArchive(request).catch(() => {});
+        throw { kind: "cancelled", message: "Cancelled" };
+      }
+    }
+  }
+}
+
+/** One attempt to open the archive under `request`, with `password` when given. */
+async function openWith(source: Location, name: string, request: number, password: string | undefined): Promise<OpenedArchive> {
   opening.current = { request, name, phase: null, done: 0, total: 0 };
   const unlisten = await api
     .onArchiveProgress((p) => {
@@ -57,7 +100,7 @@ export async function openArchive(source: Location, name: string): Promise<Opene
     })
     .catch(() => undefined);
   try {
-    const a = await api.openArchive(source, request);
+    const a = await api.openArchive(source, request, password);
     openArchives.set(a.fsId, a);
     fsNames[a.fsId] = a.name;
     return a;

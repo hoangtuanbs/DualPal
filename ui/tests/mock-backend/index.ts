@@ -113,6 +113,8 @@ export interface Scenario {
   activity: ActivityRecord[];
   /** Contents of archive files, by path on the local tree; `open_archive` serves them. */
   archives?: Record<string, Tree>;
+  /** Passwords of protected archives, by path on the local tree. */
+  archivePasswords?: Record<string, string>;
 }
 
 export const defaultScenario = (): Scenario => ({
@@ -536,6 +538,11 @@ const handlers: Record<string, Handler> = {
     const loc: Location = a.location;
     const contents = s.scenario.archives?.[loc.path];
     if (!contents) throw { kind: "invalid", message: `${loc.path} is damaged or not a supported archive` };
+    const password = s.scenario.archivePasswords?.[loc.path];
+    if (password !== undefined) {
+      if (a.password === undefined) throw { kind: "passwordRequired", message: "password-protected archives need a password" };
+      if (a.password !== password) throw { kind: "wrongPassword", message: "the password is wrong for this archive" };
+    }
     const fsId = `archive:${++s.archiveCount}`;
     s.scenario.trees[fsId] = structuredClone(contents);
     return { fsId, name: baseName(loc.path), source: loc };

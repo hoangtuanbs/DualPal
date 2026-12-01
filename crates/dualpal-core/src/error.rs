@@ -21,6 +21,12 @@ pub enum Error {
     Connection(String),
     #[error("sign-in failed: {0}")]
     AuthFailed(String),
+    /// An archive is password-protected and no password was given.
+    #[error("{0}")]
+    PasswordRequired(String),
+    /// The password given for an archive is not the one it was made with.
+    #[error("{0}")]
+    WrongPassword(String),
     /// The server's host key is not in known_hosts yet; the user must confirm it.
     #[error("unknown host {host}, key fingerprint {fingerprint}")]
     UnknownHost { host: String, fingerprint: String },
@@ -89,6 +95,8 @@ impl Error {
             Error::Cancelled => "cancelled",
             Error::Connection(_) => "connection",
             Error::AuthFailed(_) => "authFailed",
+            Error::PasswordRequired(_) => "passwordRequired",
+            Error::WrongPassword(_) => "wrongPassword",
             Error::UnknownHost { .. } => "unknownHost",
             Error::HostKeyChanged { .. } => "hostKeyChanged",
             Error::Locked => "locked",

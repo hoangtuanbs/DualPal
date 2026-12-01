@@ -2,7 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use dualpal_core::{
-    ActivityLog, ConflictPolicy, Location, Operation, OperationQueue, OperationStatus, Registry,
+    ActivityLog, ArchiveFormat, ConflictPolicy, Location, Operation, OperationQueue,
+    OperationStatus, Registry,
 };
 
 fn loc(p: &Path) -> Location {
@@ -452,6 +453,7 @@ async fn compresses_files_and_folders_into_a_zip() {
     let op = Operation::Compress {
         sources: vec![loc(&src), loc(&lone)],
         destination: loc(&zip_path),
+        format: ArchiveFormat::Zip,
     };
     let info = run(&q, op.clone()).await;
     assert_eq!(info.status, OperationStatus::Completed, "{:?}", info.error);

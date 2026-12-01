@@ -13,6 +13,7 @@
     type ConflictPolicy,
     type Favorite,
     type Volume,
+    type ArchiveFormat,
     type Location,
     type Operation,
     type OperationInfo,
@@ -37,7 +38,7 @@
   import { fsNames } from "./lib/fs-names.svelte";
   import { patternMatcher } from "./lib/fileTypes";
   import { PaneGroup, PaneState } from "./lib/pane-state.svelte";
-  import { cancelOpening, closeArchive, isArchiveFs, isArchiveName, isSingleCompressed, openArchive, opening, setShownLocations } from "./lib/archives.svelte";
+  import { cancelOpening, closeArchive, isArchiveFs, isArchiveName, isSingleCompressed, openArchive, opening, setArchivePasswordPrompt, setShownLocations } from "./lib/archives.svelte";
   import CompareView from "./lib/CompareView.svelte";
   import MultiRename from "./lib/MultiRename.svelte";
   import CommandPalette, { type Command } from "./lib/CommandPalette.svelte";
@@ -70,6 +71,13 @@
   const allPanes = () => groups.flatMap((g) => g.tabs);
   // Archives no tab shows are closed.
   setShownLocations(() => allPanes().map((p) => p.location));
+  setArchivePasswordPrompt((name, wrong) =>
+    askPassword(
+      `Open ${name}`,
+      wrong ? "The password is wrong. Enter the password of this archive." : "This archive is password-protected. Enter its password to open it.",
+      "Open",
+    ),
+  );
 
   let showInspector = $state(true);
   /** The left pane's share of the width; the divider between the panes moves it. */
@@ -597,8 +605,17 @@
 
   // ---- master password ----------------------------------------------------------
 
-  /** Ask for a password; null when cancelled. */
-  async function askPassword(title: string, message: string, confirmLabel: string): Promise<string | null> {
+  /** The last password prompt asked for; the next one waits until it is answered. */
+  let passwordTurn: Promise<unknown> = Promise.resolve();
+
+  /** Ask for a password; null when cancelled. Prompts queue, so one never replaces another. */
+  function askPassword(title: string, message: string, confirmLabel: string): Promise<string | null> {
+    const run = passwordTurn.then(() => showPasswordPrompt(title, message, confirmLabel));
+    passwordTurn = run.catch(() => null);
+    return run;
+  }
+
+  async function showPasswordPrompt(title: string, message: string, confirmLabel: string): Promise<string | null> {
     passwordPrompt = null;
     await tick();
     promptSerial++;
@@ -973,7 +990,9 @@
       { id: "view", group: "File", title: "View", run: viewFile },
       { id: "edit", group: "File", title: "Edit in Editor", run: editInEditor },
       { id: "terminal", group: "File", title: "Open Terminal Here", run: openTerminal },
-      { id: "compress", group: "File", title: "Compress into ZIP", run: compress },
+      { id: "compress", group: "File", title: "Compress into ZIP", run: () => compress("zip") },
+      { id: "compress7z", group: "File", title: "Compress into 7z", run: () => compress("7z") },
+      { id: "compressTarGz", group: "File", title: "Compress into tar.gz", run: () => compress("tarGz") },
       { id: "find", group: "File", title: "Find files…", run: () => active.location && (showFind = true) },
       { id: "checksums", group: "File", title: "Calculate Checksums…", run: calculateChecksums },
       { id: "verifyChecksums", group: "File", title: "Verify Checksums", run: () => active.current && verifyChecksums(active.current) },
@@ -1321,16 +1340,17 @@
     checksumJob = { kind: "verify", file: { fs: loc.fs, path: entry.path } };
   }
 
-  /** Zip the targets into a new archive next to them. */
-  function compress() {
+  /** Archive the targets into a new archive next to them. */
+  function compress(format: ArchiveFormat = "zip") {
     const loc = active.location;
     const t = active.targets;
     if (!loc || !t.length || readOnlyHere()) return;
+    const ext = { zip: ".zip", "7z": ".7z", tarGz: ".tar.gz" }[format];
     const taken = new Set(active.entries.map((e) => e.name.toLowerCase()));
     const stem = t.length === 1 ? t[0].name.replace(/\.[^.]+$/, "") || t[0].name : "Archive";
-    let name = `${stem}.zip`;
-    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${stem} ${n}.zip`;
-    enqueue({ type: "compress", sources: locationsOf(active), destination: { fs: loc.fs, path: join(loc, name) } });
+    let name = `${stem}${ext}`;
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${stem} ${n}${ext}`;
+    enqueue({ type: "compress", sources: locationsOf(active), destination: { fs: loc.fs, path: join(loc, name) }, format });
   }
 
   /** \\server\share\ paths, including WSL's \\wsl.localhost\<distro>\. */
@@ -1491,7 +1511,9 @@
       single
         ? { label: "Rename…", icon: "rename", shortcut: keyOf("rename"), run: rename }
         : { label: `Rename${what}…`, icon: "multi-rename", shortcut: keyOf("multiRename"), run: multiRename },
-      { label: "Compress into ZIP", icon: "archive", run: compress },
+      { label: "Compress into ZIP", icon: "archive", run: () => compress("zip") },
+      { label: "Compress into 7z", icon: "archive", run: () => compress("7z") },
+      { label: "Compress into tar.gz", icon: "archive", run: () => compress("tarGz") },
       { label: "Calculate Checksums…", run: calculateChecksums },
       ...(single && checksumAlgorithmOf(single.name) && single.kind === "file"
         ? [{ label: "Verify Checksums", run: () => verifyChecksums(single) }]
@@ -1778,7 +1800,7 @@
       <button onclick={editInEditor} aria-label="Edit" title="Edit in your preferred editor (F4). Files on servers upload again when you save."
         ><Icon name="edit" /></button
       >
-      <button onclick={compress} aria-label="Compress" title="Compress into a ZIP archive"><Icon name="archive" /></button>
+      <button onclick={() => compress("zip")} aria-label="Compress" title="Compress into a ZIP archive"><Icon name="archive" /></button>
       <button onclick={trash} aria-label="Trash" title="Move to Trash (F8 / Delete). Shift+Delete deletes permanently."><Icon name="trash" /></button>
     </div>
     <div class="group" inert={frozen}>

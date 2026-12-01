@@ -1,6 +1,6 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PaneState } from "./pane-state.svelte";
-import { archiveCrumbs, archiveStem, isArchiveName, isSingleCompressed, openArchives, releaseArchives, setShownLocations } from "./archives.svelte";
+import { archiveCrumbs, archiveStem, isArchiveName, isSingleCompressed, openArchive, openArchives, releaseArchives, setArchivePasswordPrompt, setShownLocations } from "./archives.svelte";
 import { defaultScenario, installMockBackend, tree, type MockHandle } from "../../tests/mock-backend";
 import type { Location } from "./api";
 
@@ -137,5 +137,116 @@ describe("UI-UNIT-020 entering and leaving archives", () => {
     expect(crumbs[2].loc).toEqual({ fs: "local", path: "/home/user" });
     expect(crumbs[3].loc).toEqual({ fs, path: "/" });
     expect(archiveCrumbs(HOME, outer)).toBeNull();
+  });
+});
+
+describe("UI-UNIT-021 password-protected archives", () => {
+  const LOCKED: Location = { fs: "local", path: "/home/user/locked.zip" };
+
+  beforeEach(() => {
+    const s = defaultScenario();
+    s.trees.local = tree({ "/home/user/": "", "/home/user/locked.zip": "zip-bytes" });
+    s.archives = { "/home/user/locked.zip": tree({ "/secret.txt": "shh" }) };
+    s.archivePasswords = { "/home/user/locked.zip": "open sesame" };
+    mock = installMockBackend(s);
+  });
+
+  it("asks for the password, again after a wrong one, and opens with the right one", async () => {
+    const asked: [string, boolean][] = [];
+    const answers = ["wrong", "open sesame"];
+    setArchivePasswordPrompt(async (name, wrong) => {
+      asked.push([name, wrong]);
+      return answers.shift() ?? null;
+    });
+    const a = await openArchive(LOCKED, "locked.zip");
+    expect(asked).toEqual([["locked.zip", false], ["locked.zip", true]]);
+    expect(openArchives.get(a.fsId)?.name).toBe("locked.zip");
+    // The password is sent with the request that opened it, and only there.
+    const sent = mock.calls("open_archive").map((c) => c.password);
+    expect(sent).toEqual([undefined, "wrong", "open sesame"]);
+  });
+
+  it("opens nothing when the person cancels the prompt", async () => {
+    setArchivePasswordPrompt(async () => null);
+    await expect(openArchive(LOCKED, "locked.zip")).rejects.toMatchObject({ kind: "cancelled" });
+    expect(openArchives.size).toBe(0);
+    expect(mock.calls("open_archive")).toHaveLength(1);
+  });
+
+  it("every attempt uses one request id, and cancelling the prompt releases it", async () => {
+    const answers = ["wrong", null];
+    setArchivePasswordPrompt(async () => answers.shift() ?? null);
+    await expect(openArchive(LOCKED, "locked.zip")).rejects.toMatchObject({ kind: "cancelled" });
+    const requests = mock.calls("open_archive").map((c) => c.request);
+    expect(requests).toHaveLength(2);
+    expect(new Set(requests).size).toBe(1);
+    const cancelled = mock.calls("cancel_open_archive").map((c) => c.request);
+    expect(cancelled).toEqual([requests[0]]);
+  });
+});
+
+describe("UI-UNIT-022 several locked archives at once", () => {
+  const FIRST: Location = { fs: "local", path: "/home/user/first.zip" };
+  const SECOND: Location = { fs: "local", path: "/home/user/second.zip" };
+
+  beforeEach(() => {
+    const s = defaultScenario();
+    s.trees.local = tree({ "/home/user/": "", "/home/user/first.zip": "zip-bytes", "/home/user/second.zip": "zip-bytes" });
+    s.archives = { "/home/user/first.zip": tree({ "/one.txt": "1" }), "/home/user/second.zip": tree({ "/two.txt": "2" }) };
+    s.archivePasswords = { "/home/user/first.zip": "pw-one", "/home/user/second.zip": "pw-two" };
+    mock = installMockBackend(s);
+  });
+
+  /** A prompt that waits for the test to answer it, recording how many are open at once. */
+  function manualPrompts() {
+    const shown: { name: string; answer: (v: string | null) => void }[] = [];
+    let open = 0;
+    let most = 0;
+    setArchivePasswordPrompt(
+      (name) =>
+        new Promise((resolve) => {
+          open++;
+          most = Math.max(most, open);
+          shown.push({
+            name,
+            answer: (v) => {
+              open--;
+              resolve(v);
+            },
+          });
+        }),
+    );
+    return { shown, most: () => most };
+  }
+
+  it("two locked archives requested at once are both prompted for, one at a time, and both open", async () => {
+    const prompts = manualPrompts();
+    const a = openArchive(FIRST, "first.zip");
+    const b = openArchive(SECOND, "second.zip");
+    await vi.waitFor(() => expect(prompts.shown).toHaveLength(1));
+    expect(prompts.shown[0].name).toBe("first.zip");
+    prompts.shown[0].answer("pw-one");
+    await vi.waitFor(() => expect(prompts.shown).toHaveLength(2));
+    expect(prompts.shown[1].name).toBe("second.zip");
+    prompts.shown[1].answer("pw-two");
+    const [opened1, opened2] = await Promise.all([a, b]);
+    expect(opened1.name).toBe("first.zip");
+    expect(opened2.name).toBe("second.zip");
+    expect(prompts.most()).toBe(1);
+    expect(openArchives.size).toBe(2);
+  });
+
+  it("cancelling the first prompt rejects only its archive; the second still prompts and opens", async () => {
+    const prompts = manualPrompts();
+    const a = openArchive(FIRST, "first.zip");
+    const b = openArchive(SECOND, "second.zip");
+    await vi.waitFor(() => expect(prompts.shown).toHaveLength(1));
+    prompts.shown[0].answer(null);
+    await expect(a).rejects.toMatchObject({ kind: "cancelled" });
+    await vi.waitFor(() => expect(prompts.shown).toHaveLength(2));
+    expect(prompts.shown[1].name).toBe("second.zip");
+    prompts.shown[1].answer("pw-two");
+    expect((await b).name).toBe("second.zip");
+    expect(openArchives.size).toBe(1);
   });
 });

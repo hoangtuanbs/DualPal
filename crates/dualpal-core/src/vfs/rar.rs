@@ -9,7 +9,7 @@
 //! callback in chunks. That lets a file be streamed out without writing it
 //! to disk, and stopped at any chunk.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, CString};
 use std::path::Path;
 
 use unrar_sys as native;
@@ -31,8 +31,10 @@ pub struct RarEntry {
 
 #[derive(Debug)]
 pub enum RarError {
-    /// The headers are encrypted, or a password is asked for.
+    /// The headers are encrypted, or a password is asked for, and none was given.
     Password,
+    /// A password was given, and it does not open the archive.
+    WrongPassword,
     /// The callback stopped the read (the reader went away, or it failed).
     Stopped,
     /// UnRAR's own error code.
@@ -50,6 +52,7 @@ impl std::fmt::Display for RarError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RarError::Password => f.write_str("the archive needs a password"),
+            RarError::WrongPassword => f.write_str("the password is wrong"),
             RarError::Stopped => f.write_str("reading was stopped"),
             RarError::Code(c) => f.write_str(match *c {
                 native::ERAR_NO_MEMORY => "not enough memory",
@@ -233,10 +236,16 @@ struct Archive {
     handle: *const native::Handle,
     flags: u32,
     sink: Box<Sink>,
+    /// A password was given: a password UnRAR asks for again is wrong.
+    password: bool,
+    /// The current entry is encrypted (set by [`Archive::next`]).
+    entry_encrypted: bool,
 }
 
 impl Archive {
-    fn open(path: &Path, mode: u32) -> Result<Self, RarError> {
+    /// Open the archive at `path`. `password` is set on the handle before
+    /// any header is read, so that encrypted headers and files can be read.
+    fn open(path: &Path, mode: u32, password: Option<&str>) -> Result<Self, RarError> {
         let mut sink = Box::new(Sink {
             data: None,
             password_asked: false,
@@ -283,13 +292,16 @@ impl Archive {
             native::RAROpenArchiveEx(&mut data as *mut OpenData as *const native::OpenArchiveDataEx)
         };
         let (open_result, flags) = (data.open_result, data.flags);
+        let password_given = password.is_some();
         if handle.is_null() || open_result != 0 {
             if !handle.is_null() {
                 // SAFETY: a non-null handle from RAROpenArchiveEx.
                 unsafe { native::RARCloseArchive(handle) };
             }
             return Err(match open_result as c_int {
-                native::ERAR_MISSING_PASSWORD | native::ERAR_BAD_PASSWORD => RarError::Password,
+                native::ERAR_MISSING_PASSWORD => RarError::Password,
+                native::ERAR_BAD_PASSWORD if password_given => RarError::WrongPassword,
+                native::ERAR_BAD_PASSWORD => RarError::Password,
                 c => RarError::Code(c),
             });
         }
@@ -297,11 +309,29 @@ impl Archive {
             handle,
             flags,
             sink,
+            password: password_given,
+            entry_encrypted: false,
         };
-        if archive.flags & native::ROADF_ENCHEADERS != 0 {
+        if archive.flags & native::ROADF_ENCHEADERS != 0 && password.is_none() {
             return Err(RarError::Password);
         }
+        if let Some(password) = password {
+            // A password with a NUL in it cannot be any archive's.
+            let c = CString::new(password).map_err(|_| RarError::WrongPassword)?;
+            // SAFETY: an open handle; UnRAR copies the string.
+            unsafe { native::RARSetPassword(archive.handle, c.as_ptr()) };
+        }
         Ok(archive)
+    }
+
+    /// The error for a password UnRAR refused: wrong if one was given,
+    /// missing otherwise.
+    fn refused(&self) -> RarError {
+        if self.password {
+            RarError::WrongPassword
+        } else {
+            RarError::Password
+        }
     }
 
     /// The next header, or `None` at the end.
@@ -315,9 +345,20 @@ impl Archive {
             )
         };
         match code {
-            native::ERAR_SUCCESS => Ok(Some(h)),
+            native::ERAR_SUCCESS => {
+                self.entry_encrypted = h.flags & native::RHDF_ENCRYPTED != 0;
+                Ok(Some(h))
+            }
             native::ERAR_END_ARCHIVE => Ok(None),
-            _ if self.sink.password_asked => Err(RarError::Password),
+            native::ERAR_BAD_PASSWORD | native::ERAR_MISSING_PASSWORD => Err(self.refused()),
+            // A wrong password decrypts the headers to garbage, which UnRAR
+            // reports as bad data.
+            native::ERAR_BAD_DATA
+                if self.password && self.flags & native::ROADF_ENCHEADERS != 0 =>
+            {
+                Err(RarError::WrongPassword)
+            }
+            _ if self.sink.password_asked => Err(self.refused()),
             c => Err(RarError::Code(c)),
         }
     }
@@ -335,8 +376,15 @@ impl Archive {
             unsafe { native::RARProcessFileW(self.handle, op, std::ptr::null(), std::ptr::null()) };
         if code == native::ERAR_SUCCESS {
             Ok(())
-        } else if self.sink.password_asked {
-            Err(RarError::Password)
+        } else if self.sink.password_asked
+            || code == native::ERAR_BAD_PASSWORD
+            || code == native::ERAR_MISSING_PASSWORD
+        {
+            Err(self.refused())
+        } else if code == native::ERAR_BAD_DATA && self.password && self.entry_encrypted {
+            // A RAR 4 file decrypts to garbage with a wrong password, which
+            // fails its checksum.
+            Err(RarError::WrongPassword)
         } else if code == native::ERAR_UNKNOWN || code == native::ERAR_EWRITE {
             // A callback returning -1 shows up as one of these.
             Err(RarError::Stopped)
@@ -387,9 +435,10 @@ fn dos_time_ms(t: u32) -> Option<i64> {
     Some((days * 86_400 + secs) * 1000)
 }
 
-/// Every entry of the archive at `path`.
-pub fn list(path: &Path) -> Result<Vec<RarEntry>, RarError> {
-    let mut a = Archive::open(path, native::RAR_OM_LIST)?;
+/// Every entry of the archive at `path`. `password`, when given, opens
+/// encrypted headers and is kept for reading the encrypted files.
+pub fn list(path: &Path, password: Option<&str>) -> Result<Vec<RarEntry>, RarError> {
+    let mut a = Archive::open(path, native::RAR_OM_LIST, password)?;
     let mut out = Vec::new();
     while let Some(h) = a.next()? {
         let (wide_name, narrow_name) = (h.file_name_w, h.file_name);
@@ -417,14 +466,15 @@ pub fn list(path: &Path) -> Result<Vec<RarEntry>, RarError> {
 
 /// Unpack entry number `index` (in [`list`] order) of the archive at
 /// `path`, handing its bytes to `data` in chunks; `data` returns false to
-/// stop. Earlier entries are skipped (in a solid archive UnRAR still
-/// decodes them, as it must).
+/// stop. `password` is as for [`list`]. Earlier entries are skipped (in a
+/// solid archive UnRAR still decodes them, as it must).
 pub fn read(
     path: &Path,
     index: usize,
+    password: Option<&str>,
     data: &mut dyn FnMut(&[u8]) -> bool,
 ) -> Result<(), RarError> {
-    let mut a = Archive::open(path, native::RAR_OM_EXTRACT)?;
+    let mut a = Archive::open(path, native::RAR_OM_EXTRACT, password)?;
     let mut i = 0;
     while a.next()?.is_some() {
         if i == index {

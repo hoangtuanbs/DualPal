@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use dualpal_core::vfs::LocalFs;
 use dualpal_core::{
-    ActivityLog, ConflictPolicy, Location, Operation, OperationInfo, OperationQueue,
+    ActivityLog, ArchiveFormat, ConflictPolicy, Location, Operation, OperationInfo, OperationQueue,
     OperationStatus, Registry,
 };
 use dualpal_testkit::{collect_events, eventually, FaultyFs, MemFs};
@@ -692,6 +692,7 @@ async fn compress_keeps_unicode_names_empty_folders_and_empty_files() {
         Operation::Compress {
             sources: vec![loc(&src)],
             destination: loc(&zip_path),
+            format: ArchiveFormat::Zip,
         },
     )
     .await;
@@ -748,6 +749,7 @@ async fn compress_onto_an_existing_file_is_refused() {
         Operation::Compress {
             sources: vec![loc(&src)],
             destination: loc(&existing),
+            format: ArchiveFormat::Zip,
         },
     )
     .await;
@@ -776,6 +778,7 @@ async fn compress_writes_under_a_temporary_name() {
     let job = || Operation::Compress {
         sources: vec![loc(&src)],
         destination: Location::new("remote", zip.to_string_lossy()),
+        format: ArchiveFormat::Zip,
     };
     let names = |dir: &Path| -> Vec<String> {
         std::fs::read_dir(dir)

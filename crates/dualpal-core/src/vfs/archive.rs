@@ -20,6 +20,11 @@
 //! * rar: the headers are listed with UnRAR; a file is unpacked to the
 //!   reader chunk by chunk (see [`super::rar`]).
 //!
+//! A password-protected zip, 7z or rar opens with the password given to
+//! [`open_archive`]; without one it fails with [`Error::PasswordRequired`],
+//! and with a wrong one with [`Error::WrongPassword`]. The password is kept
+//! in memory for as long as the archive is open, and never written to disk.
+//!
 //! An archive on a server, or inside another archive, is downloaded into the
 //! scratch folder first. The scratch folder is removed when the last user of
 //! the [`ArchiveFs`] (a pane, or a copy still reading from it) lets go.
@@ -44,14 +49,31 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use super::{is_safe_local_name, safe_local_name, Entry, EntryKind, FileSystem, LocalFs, Reader};
 use super::{Location, Registry, Writer};
 use crate::error::{Error, Result};
 use crate::ops::{OperationQueue, OperationStatus};
 
-/// Message for zip and 7z archives that need a password.
-pub const ENCRYPTED: &str = "password-protected archives are not supported yet";
+/// Message for an archive that needs a password and was given none.
+pub const ENCRYPTED: &str = "password-protected archives need a password";
+
+/// Message for an archive whose password is not the one it was made with.
+pub const WRONG_PASSWORD: &str = "the password is wrong for this archive";
+
+fn password_required() -> Error {
+    Error::PasswordRequired(ENCRYPTED.into())
+}
+
+fn wrong_password() -> Error {
+    Error::WrongPassword(WRONG_PASSWORD.into())
+}
+
+/// The password as text, for the readers that take one.
+fn secret_str(password: &Option<Zeroizing<String>>) -> Option<&str> {
+    password.as_ref().map(|p| p.as_str())
+}
 
 /// Prefix of the ids under which open archives are registered.
 pub const ID_PREFIX: &str = "archive:";
@@ -346,16 +368,18 @@ fn damaged(name: &str, e: impl std::fmt::Display) -> Error {
     ))
 }
 
-fn index_zip(path: &Path, name: &str) -> Result<Index> {
+fn index_zip(path: &Path, name: &str, password: Option<&str>) -> Result<Index> {
     let file = File::open(path).map_err(|e| Error::io(path.to_string_lossy(), e))?;
     let mut za = zip::ZipArchive::new(file).map_err(|e| damaged(name, e))?;
     let mut index = Index::new();
     // Each file with data.
     let mut with_data = Vec::new();
+    // The first encrypted file with data, which checks the password.
+    let mut first_encrypted = None;
     for i in 0..za.len() {
         let e = za.by_index_data(i).map_err(|e| damaged(name, e))?;
-        if e.encrypted() {
-            return Err(Error::Unsupported(ENCRYPTED.into()));
+        if e.encrypted() && password.is_none() {
+            return Err(password_required());
         }
         let raw = e.name().map_err(|e| damaged(name, e))?.into_owned();
         let parts = clean_parts(&raw, true);
@@ -383,6 +407,9 @@ fn index_zip(path: &Path, name: &str) -> Result<Index> {
             let symlink = e.is_symlink();
             if !symlink && e.compressed_size() > 0 {
                 with_data.push(i);
+                if e.encrypted() && first_encrypted.is_none() {
+                    first_encrypted = Some(i);
+                }
             }
             Node {
                 kind: if symlink {
@@ -422,6 +449,16 @@ fn index_zip(path: &Path, name: &str) -> Result<Index> {
             return Err(Error::Invalid(format!(
                 "{name} has overlapping entries and may be a zip bomb, so it is not opened"
             )));
+        }
+    }
+    // AES checks the password when a file is opened; a wrong ZipCrypto
+    // password passes the check about one time in 256 and then fails the
+    // file's CRC when it is read.
+    if let (Some(password), Some(i)) = (password, first_encrypted) {
+        match za.by_index_decrypt(i, password.as_bytes()) {
+            Err(zip::result::ZipError::InvalidPassword) => return Err(wrong_password()),
+            Err(e) => return Err(damaged(name, e)),
+            Ok(_) => {}
         }
     }
     Ok(index)
@@ -498,22 +535,145 @@ fn index_tar(path: &Path, name: &str) -> Result<Index> {
     Ok(index)
 }
 
-fn seven_error(name: &str, e: sevenz_rust2::Error) -> Error {
+/// The 7z password for `password` (none: an empty one, which only opens
+/// unencrypted archives).
+fn seven_password(password: Option<&str>) -> sevenz_rust2::Password {
+    match password {
+        Some(p) => sevenz_rust2::Password::new(p),
+        None => sevenz_rust2::Password::empty(),
+    }
+}
+
+fn seven_error(name: &str, e: sevenz_rust2::Error, password: Option<&str>) -> Error {
     use sevenz_rust2::Error as E;
     match e {
-        E::PasswordRequired | E::MaybeBadPassword(_) => Error::Unsupported(ENCRYPTED.into()),
+        E::PasswordRequired => password_required(),
+        E::MaybeBadPassword(_) if password.is_some() => wrong_password(),
+        E::MaybeBadPassword(_) => password_required(),
         e => damaged(name, e),
     }
 }
 
-fn index_7z(path: &Path, name: &str) -> Result<(Index, sevenz_rust2::Archive)> {
+/// How many decoded bytes of an encrypted 7z file are read to check the
+/// password. A wrong password fails well before this.
+const SEVEN_CHECK_BYTES: u64 = 4 << 20;
+
+/// Discards what it is given, up to [`SEVEN_CHECK_BYTES`], and stops when
+/// the read is cancelled. Both stops are errors, which the caller tells
+/// apart by the flags.
+struct PasswordCheck<'a> {
+    cancel: &'a CancellationToken,
+    written: u64,
+    /// The cap was reached: the data decoded far enough to check.
+    full: bool,
+    cancelled: bool,
+}
+
+impl Write for PasswordCheck<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            self.cancelled = true;
+            return Err(io::Error::other("cancelled"));
+        }
+        let room = SEVEN_CHECK_BYTES - self.written;
+        if room == 0 {
+            self.full = true;
+            return Err(io::Error::other("enough data to check the password"));
+        }
+        let n = buf.len().min(room as usize);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The unpacked and packed sizes of 7z block `block`.
+fn seven_block_sizes(archive: &sevenz_rust2::Archive, block: usize) -> (u64, u64) {
+    let first = archive.stream_map.block_first_pack_stream_index();
+    let packs = archive.pack_sizes();
+    let start = first.get(block).copied().unwrap_or(packs.len());
+    let end = first.get(block + 1).copied().unwrap_or(packs.len());
+    let packed = packs.get(start..end).unwrap_or_default().iter().sum();
+    (archive.blocks[block].get_unpack_size(), packed)
+}
+
+/// Checks `password` against the encrypted 7z file whose block is smallest,
+/// by decoding the start of that file. Skipped when the header is encrypted
+/// (reading the archive already proved the password), and when the block
+/// looks like a bomb (reading the file refuses it anyway).
+fn check_seven_password(
+    file: &mut File,
+    path: &Path,
+    archive: &sevenz_rust2::Archive,
+    password: &str,
+    cancel: &CancellationToken,
+    bomb_min: u64,
+) -> Result<()> {
+    // The encrypted file with data in the smallest block. An empty file's
+    // block holds no data to check the password against.
+    let mut pick: Option<(usize, usize, u64, u64)> = None;
+    for (i, e) in archive.files.iter().enumerate() {
+        if !e.has_stream() || e.size() == 0 || !archive.is_file_encrypted(i) {
+            continue;
+        }
+        let Some(block) = archive
+            .stream_map
+            .file_block_index
+            .get(i)
+            .copied()
+            .flatten()
+        else {
+            continue;
+        };
+        let (unpacked, packed) = seven_block_sizes(archive, block);
+        if pick.is_none_or(|p| unpacked < p.2) {
+            pick = Some((i, block, unpacked, packed));
+        }
+    }
+    let Some((i, block, unpacked, packed)) = pick else {
+        return Ok(());
+    };
+    if looks_like_bomb(unpacked, packed, bomb_min) {
+        return Ok(());
+    }
+    // An encrypted header only decodes with the password, which the read
+    // above has already checked.
+    if sevenz_rust2::Archive::read(file, &sevenz_rust2::Password::empty()).is_err() {
+        return Ok(());
+    }
+    let check = sevenz_rust2::Password::new(password);
+    let mut out = PasswordCheck {
+        cancel,
+        written: 0,
+        full: false,
+        cancelled: false,
+    };
+    match seven_copy(path, archive, i, block, &check, &mut out) {
+        _ if out.full => Ok(()),
+        _ if out.cancelled => Err(Error::Cancelled),
+        Ok(()) => Ok(()),
+        // An AES or LZMA error before the cap: the password is wrong.
+        Err(_) => Err(wrong_password()),
+    }
+}
+
+fn index_7z(
+    path: &Path,
+    name: &str,
+    password: Option<&str>,
+    cancel: &CancellationToken,
+    bomb_min: u64,
+) -> Result<(Index, sevenz_rust2::Archive)> {
     let mut file = File::open(path).map_err(|e| Error::io(path.to_string_lossy(), e))?;
-    let archive = sevenz_rust2::Archive::read(&mut file, &sevenz_rust2::Password::empty())
-        .map_err(|e| seven_error(name, e))?;
+    let archive = sevenz_rust2::Archive::read(&mut file, &seven_password(password))
+        .map_err(|e| seven_error(name, e, password))?;
     let mut index = Index::new();
     for (i, e) in archive.files.iter().enumerate() {
-        if archive.is_file_encrypted(i) {
-            return Err(Error::Unsupported(ENCRYPTED.into()));
+        if archive.is_file_encrypted(i) && password.is_none() {
+            return Err(password_required());
         }
         if e.is_anti_item() {
             continue;
@@ -552,12 +712,16 @@ fn index_7z(path: &Path, name: &str) -> Result<(Index, sevenz_rust2::Archive)> {
         };
         index.insert(&parts, node);
     }
+    if let Some(password) = password {
+        check_seven_password(&mut file, path, &archive, password, cancel, bomb_min)?;
+    }
     Ok((index, archive))
 }
 
 fn rar_error(name: &str, e: super::rar::RarError) -> Error {
     match e {
-        super::rar::RarError::Password => Error::Unsupported(ENCRYPTED.into()),
+        super::rar::RarError::Password => password_required(),
+        super::rar::RarError::WrongPassword => wrong_password(),
         e if e.is_missing_volume() => Error::Unsupported(format!(
             "{name} is part of a multi-volume RAR set, which is not supported yet"
         )),
@@ -565,12 +729,19 @@ fn rar_error(name: &str, e: super::rar::RarError) -> Error {
     }
 }
 
-fn index_rar(path: &Path, name: &str) -> Result<Index> {
-    let entries = super::rar::list(path).map_err(|e| rar_error(name, e))?;
+fn index_rar(path: &Path, name: &str, password: Option<&str>) -> Result<Index> {
+    let entries = super::rar::list(path, password).map_err(|e| rar_error(name, e))?;
     let mut index = Index::new();
+    // The first encrypted file with data, which checks the password.
+    let mut first_encrypted = None;
     for (i, e) in entries.iter().enumerate() {
         if e.encrypted {
-            return Err(Error::Unsupported(ENCRYPTED.into()));
+            if password.is_none() {
+                return Err(password_required());
+            }
+            if first_encrypted.is_none() && !e.dir && e.size > 0 {
+                first_encrypted = Some(i);
+            }
         }
         if e.split {
             return Err(Error::Unsupported(format!(
@@ -604,6 +775,14 @@ fn index_rar(path: &Path, name: &str) -> Result<Index> {
             }
         };
         index.insert(&parts, node);
+    }
+    if let (Some(password), Some(i)) = (password, first_encrypted) {
+        // Unpacking the start of the file: UnRAR checks the password of a
+        // RAR 5 file here. Other failures show when the file is read.
+        let check = super::rar::read(path, i, Some(password), &mut |_: &[u8]| false);
+        if let Err(super::rar::RarError::WrongPassword) = check {
+            return Err(wrong_password());
+        }
     }
     Ok(index)
 }
@@ -911,6 +1090,9 @@ struct Inner {
     index: Index,
     /// Files bigger than this are refused when they look like a bomb.
     bomb_min: u64,
+    /// The password the archive was opened with, kept only in memory and
+    /// wiped when the archive is closed.
+    password: Option<Zeroizing<String>>,
     /// Held by every read, so the scratch folder outlives them.
     _scratch: Arc<Scratch>,
 }
@@ -948,14 +1130,16 @@ pub type ProgressFn = Arc<dyn Fn(OpenProgress) + Send + Sync>;
 
 impl ArchiveFs {
     /// Open the archive file `file` (on the local disk) under the id `id`.
+    #[allow(clippy::too_many_arguments)]
     fn open_blocking(
         id: String,
         file: PathBuf,
         name: String,
         source: Location,
-        scratch: Scratch,
+        scratch: Arc<Scratch>,
         cancel: &CancellationToken,
         progress: &ProgressFn,
+        password: Option<Zeroizing<String>>,
     ) -> Result<Self> {
         let bomb_min = BOMB_MIN_SIZE;
         let format = detect(&file, &name)
@@ -963,7 +1147,7 @@ impl ArchiveFs {
             .ok_or_else(|| Error::Unsupported(format!("opening {name} as an archive")))?;
         let (file, backing, index) = match format {
             Format::Zip => {
-                let index = index_zip(&file, &name)?;
+                let index = index_zip(&file, &name, secret_str(&password))?;
                 let pool = Mutex::new(Vec::new());
                 (file, Backing::Zip { pool }, index)
             }
@@ -999,11 +1183,12 @@ impl ArchiveFs {
                 (tar, Backing::Tar, index)
             }
             Format::SevenZ => {
-                let (index, archive) = index_7z(&file, &name)?;
+                let (index, archive) =
+                    index_7z(&file, &name, secret_str(&password), cancel, bomb_min)?;
                 (file, Backing::SevenZ(Box::new(archive)), index)
             }
             Format::Rar => {
-                let index = index_rar(&file, &name)?;
+                let index = index_rar(&file, &name, secret_str(&password))?;
                 (file, Backing::Tar, index)
             }
             _ => unreachable!("every format is handled above"),
@@ -1017,7 +1202,8 @@ impl ArchiveFs {
                 backing,
                 index,
                 bomb_min,
-                _scratch: Arc::new(scratch),
+                password,
+                _scratch: scratch,
             }),
         })
     }
@@ -1209,7 +1395,11 @@ impl FileSystem for ArchiveFs {
                         None => zip::ZipArchive::new(File::open(&inner.file)?).map_err(to_io)?,
                     };
                     {
-                        let mut f = za.by_index(index).map_err(to_io)?;
+                        let mut f = match secret_str(&inner.password) {
+                            Some(p) => za.by_index_decrypt(index, p.as_bytes()),
+                            None => za.by_index(index),
+                        }
+                        .map_err(to_io)?;
                         io::copy(&mut f, w)?;
                     }
                     pool.lock().unwrap().push(za);
@@ -1229,12 +1419,7 @@ impl FileSystem for ArchiveFs {
                     .ok_or_else(|| Error::Invalid(format!("{}{p} has no data block", self.name)))?;
                 // Reading a file decodes its block up to it, so the whole
                 // block is checked.
-                let first = archive.stream_map.block_first_pack_stream_index();
-                let packs = archive.pack_sizes();
-                let start = first.get(block).copied().unwrap_or(packs.len());
-                let end = first.get(block + 1).copied().unwrap_or(packs.len());
-                let packed: u64 = packs.get(start..end).unwrap_or_default().iter().sum();
-                let unpacked = archive.blocks[block].get_unpack_size();
+                let (unpacked, packed) = seven_block_sizes(archive, block);
                 if looks_like_bomb(unpacked, packed, inner.bomb_min) {
                     return Err(self.bomb(&p));
                 }
@@ -1254,7 +1439,12 @@ impl FileSystem for ArchiveFs {
                             false
                         }
                     };
-                    let result = super::rar::read(&inner.file, index, &mut sink);
+                    let result = super::rar::read(
+                        &inner.file,
+                        index,
+                        secret_str(&inner.password),
+                        &mut sink,
+                    );
                     if let Some(e) = failed {
                         return Err(e);
                     }
@@ -1270,41 +1460,72 @@ fn seven_read(inner: &Inner, index: usize, block: usize, w: &mut ChannelWriter) 
     let Backing::SevenZ(archive) = &inner.backing else {
         return Err(io::Error::other("not a 7z archive"));
     };
+    let password = seven_password(secret_str(&inner.password));
+    seven_copy(&inner.file, archive, index, block, &password, w).map_err(to_io)
+}
+
+/// Write the 7z file `index`, which is in `block` of the archive at `path`,
+/// to `w`, decoding with `password`.
+fn seven_copy(
+    path: &Path,
+    archive: &sevenz_rust2::Archive,
+    index: usize,
+    block: usize,
+    password: &sevenz_rust2::Password,
+    w: &mut dyn Write,
+) -> std::result::Result<(), sevenz_rust2::Error> {
     let target: *const sevenz_rust2::ArchiveEntry = &archive.files[index];
-    let mut f = File::open(&inner.file)?;
-    let password = sevenz_rust2::Password::empty();
-    let decoder = sevenz_rust2::BlockDecoder::new(1, block, archive, &password, &mut f);
+    let mut f = File::open(path)?;
+    let decoder = sevenz_rust2::BlockDecoder::new(1, block, archive, password, &mut f);
     let mut found = false;
-    decoder
-        .for_each_entries(&mut |entry, r| {
-            if std::ptr::eq(entry, target) {
-                found = true;
-                io::copy(r, w)?;
-                Ok(false)
-            } else {
-                Ok(true)
-            }
-        })
-        .map_err(to_io)?;
+    decoder.for_each_entries(&mut |entry, r| {
+        if std::ptr::eq(entry, target) {
+            found = true;
+            io::copy(r, w)?;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    })?;
     if !found {
-        return Err(io::Error::other("the file is missing from its block"));
+        return Err(sevenz_rust2::Error::Other(
+            "the file is missing from its block".into(),
+        ));
     }
     Ok(())
 }
 
 // ---- opening and closing ---------------------------------------------------
 
-/// Open the archive at `location` (on any registered file system). An
-/// archive that is not on the local disk is downloaded into a folder below
-/// `temp_root` first. `id` is the id to give the new file system.
-pub async fn open_archive(
+/// An archive that is on a server, or inside another archive, downloaded
+/// for opening. It is kept while the archive's password is asked for, so a
+/// retry does not download it again. Opening it hands the scratch folder to
+/// the [`ArchiveFs`]; dropping it without that removes the download.
+pub struct Download {
+    id: String,
+    location: Location,
+    name: String,
+    file: PathBuf,
+    scratch: Arc<Scratch>,
+}
+
+impl Download {
+    /// The archive this was downloaded from.
+    pub fn location(&self) -> &Location {
+        &self.location
+    }
+}
+
+/// Download the archive at `location` (if it is not on the local disk) into
+/// a folder below `temp_root`, ready to open under the id `id`.
+pub async fn download_archive(
     registry: &Registry,
     location: &Location,
     id: String,
     temp_root: &Path,
     cancel: &CancellationToken,
-    progress: ProgressFn,
-) -> Result<ArchiveFs> {
+    progress: &ProgressFn,
+) -> Result<Download> {
     let src_fs = registry.get(&location.fs)?;
     let name = src_fs
         .file_name(&location.path)
@@ -1313,7 +1534,9 @@ pub async fn open_archive(
     if entry.kind != EntryKind::File {
         return Err(Error::Invalid(format!("not a file: {}", location.path)));
     }
-    let scratch = Scratch::create(temp_root.join(id.trim_start_matches(ID_PREFIX)))?;
+    let scratch = Arc::new(Scratch::create(
+        temp_root.join(id.trim_start_matches(ID_PREFIX)),
+    )?);
     let file = if location.fs == LocalFs::ID {
         PathBuf::from(&location.path)
     } else {
@@ -1324,21 +1547,66 @@ pub async fn open_archive(
             &dst,
             entry.size,
             cancel,
-            &progress,
+            progress,
         )
         .await?;
         dst
     };
+    Ok(Download {
+        id,
+        location: location.clone(),
+        name,
+        file,
+        scratch,
+    })
+}
+
+/// Open a [`Download`] with `password`, which a protected archive needs.
+/// On a password error the download is still usable for another attempt.
+pub async fn open_download(
+    download: &Download,
+    cancel: &CancellationToken,
+    progress: ProgressFn,
+    password: Option<String>,
+) -> Result<ArchiveFs> {
+    let password = password.map(Zeroizing::new);
+    let id = download.id.clone();
+    let file = download.file.clone();
+    let name = download.name.clone();
+    let source = download.location.clone();
+    let scratch = download.scratch.clone();
     let cancel = cancel.clone();
-    let source = location.clone();
     tokio::task::spawn_blocking(move || {
-        ArchiveFs::open_blocking(id, file, name, source, scratch, &cancel, &progress)
+        ArchiveFs::open_blocking(
+            id, file, name, source, scratch, &cancel, &progress, password,
+        )
     })
     .await
     .map_err(|e| Error::Io {
-        path: location.path.clone(),
+        path: download.location.path.clone(),
         source: io::Error::other(e),
     })?
+}
+
+/// Open the archive at `location` (on any registered file system). An
+/// archive that is not on the local disk is downloaded into a folder below
+/// `temp_root` first. `id` is the id to give the new file system.
+///
+/// `password` opens a password-protected zip, 7z or RAR archive. Without it
+/// such an archive fails with [`Error::PasswordRequired`]; with a wrong one,
+/// with [`Error::WrongPassword`]. The password is kept in memory only, for
+/// as long as the archive is open.
+pub async fn open_archive(
+    registry: &Registry,
+    location: &Location,
+    id: String,
+    temp_root: &Path,
+    cancel: &CancellationToken,
+    progress: ProgressFn,
+    password: Option<String>,
+) -> Result<ArchiveFs> {
+    let download = download_archive(registry, location, id, temp_root, cancel, &progress).await?;
+    open_download(&download, cancel, progress, password).await
 }
 
 async fn download(
@@ -1414,20 +1682,47 @@ impl Archives {
         cancel: &CancellationToken,
         progress: ProgressFn,
     ) -> Result<Arc<ArchiveFs>> {
+        self.open_with_password(location, cancel, progress, None)
+            .await
+    }
+
+    /// [`Archives::open`] with the password of a protected archive.
+    pub async fn open_with_password(
+        &self,
+        location: &Location,
+        cancel: &CancellationToken,
+        progress: ProgressFn,
+        password: Option<String>,
+    ) -> Result<Arc<ArchiveFs>> {
+        let download = self.download(location, cancel, progress.clone()).await?;
+        self.open_download(&download, cancel, progress, password)
+            .await
+    }
+
+    /// Download the archive at `location` for opening, if it is not on the
+    /// local disk. Keep the result while asking for a password, and pass it
+    /// to [`Archives::open_download`] on each attempt.
+    pub async fn download(
+        &self,
+        location: &Location,
+        cancel: &CancellationToken,
+        progress: ProgressFn,
+    ) -> Result<Download> {
         let id = format!("{ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
-        let fs = Arc::new(
-            open_archive(
-                &self.registry,
-                location,
-                id.clone(),
-                &self.dir,
-                cancel,
-                progress,
-            )
-            .await?,
-        );
+        download_archive(&self.registry, location, id, &self.dir, cancel, &progress).await
+    }
+
+    /// Open a [`Archives::download`] with `password`, and register it.
+    pub async fn open_download(
+        &self,
+        download: &Download,
+        cancel: &CancellationToken,
+        progress: ProgressFn,
+        password: Option<String>,
+    ) -> Result<Arc<ArchiveFs>> {
+        let fs = Arc::new(open_download(download, cancel, progress, password).await?);
         self.registry.register(fs.clone());
-        self.open.lock().unwrap().insert(id);
+        self.open.lock().unwrap().insert(fs.id().to_string());
         Ok(fs)
     }
 
@@ -1511,7 +1806,7 @@ mod tests {
 
     /// Open the 7z `file`, then treat more than 1 MiB as big.
     fn open_small_limit(file: &Path) -> ArchiveFs {
-        let scratch = Scratch::create(file.with_extension("scratch")).unwrap();
+        let scratch = Arc::new(Scratch::create(file.with_extension("scratch")).unwrap());
         let progress: ProgressFn = Arc::new(|_| {});
         let mut fs = ArchiveFs::open_blocking(
             "archive:t".into(),
@@ -1521,6 +1816,7 @@ mod tests {
             scratch,
             &CancellationToken::new(),
             &progress,
+            None,
         )
         .unwrap();
         Arc::get_mut(&mut fs.inner).unwrap().bomb_min = 1 << 20;

@@ -14,6 +14,9 @@ export interface AboutInfo {
   arch: string;
 }
 
+/** Archive formats Dual Pal can create. */
+export type ArchiveFormat = "zip" | "7z" | "tarGz";
+
 export type EntryKind = "file" | "dir" | "other";
 
 export interface Entry {
@@ -140,7 +143,7 @@ export type Operation =
   | { type: "move"; sources: Location[]; destination: Location; conflict?: ConflictPolicy }
   | { type: "trash"; targets: Location[] }
   | { type: "delete"; targets: Location[] }
-  | { type: "compress"; sources: Location[]; destination: Location }
+  | { type: "compress"; sources: Location[]; destination: Location; format?: ArchiveFormat }
   | { type: "setMode"; location: Location; mode: number }
   | { type: "createDir"; location: Location }
   | { type: "rename"; location: Location; newName: string }
@@ -765,7 +768,9 @@ export const api = {
   onEditSessionUpdated: (cb: (s: EditSession) => void): Promise<UnlistenFn> =>
     listen<EditSession>("edit-session-updated", (e) => cb(e.payload)),
   /** Open an archive as a read-only folder. `request` names it for `cancelOpenArchive`. */
-  openArchive: (location: Location, request: number) => invoke<OpenedArchive>("open_archive", { location, request }),
+  /** `password` is sent only when given, to open a password-protected archive. */
+  openArchive: (location: Location, request: number, password?: string) =>
+    invoke<OpenedArchive>("open_archive", password === undefined ? { location, request } : { location, request, password }),
   cancelOpenArchive: (request: number) => invoke<void>("cancel_open_archive", { request }),
   /** Close an archive the panes no longer show (once no operation uses it). */
   closeArchive: (fsId: string) => invoke<void>("close_archive", { fsId }),
