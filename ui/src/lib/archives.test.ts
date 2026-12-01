@@ -172,6 +172,17 @@ describe("UI-UNIT-021 password-protected archives", () => {
     expect(openArchives.size).toBe(0);
     expect(mock.calls("open_archive")).toHaveLength(1);
   });
+
+  it("every attempt uses one request id, and cancelling the prompt releases it", async () => {
+    const answers = ["wrong", null];
+    setArchivePasswordPrompt(async () => answers.shift() ?? null);
+    await expect(openArchive(LOCKED, "locked.zip")).rejects.toMatchObject({ kind: "cancelled" });
+    const requests = mock.calls("open_archive").map((c) => c.request);
+    expect(requests).toHaveLength(2);
+    expect(new Set(requests).size).toBe(1);
+    const cancelled = mock.calls("cancel_open_archive").map((c) => c.request);
+    expect(cancelled).toEqual([requests[0]]);
+  });
 });
 
 describe("UI-UNIT-022 several locked archives at once", () => {
