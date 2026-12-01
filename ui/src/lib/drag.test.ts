@@ -6,7 +6,6 @@ import {
   isOutsideWindow,
   NATIVE_DRAG_CAP,
   nativeDragInFlight,
-  REMOTE_DRAG_NOTICE,
   remoteBytes,
   shouldStartNativeDrag,
   shouldStartStagedDrag,
@@ -112,14 +111,14 @@ describe("native drag from a pane", () => {
     expect(startCalls()).toHaveLength(1);
   });
 
-  it("shows a notice when staging fails on a server", async () => {
+  it("shows the staging error as a notice", async () => {
     vi.mocked(invoke).mockImplementation(async () => {
       throw new Error("not supported");
     });
     vi.spyOn(console, "error").mockImplementation(() => {});
     const onnotice = vi.fn();
     await startNativeDrag([file("/a.txt")], REMOTE, onnotice);
-    expect(onnotice).toHaveBeenCalledWith(REMOTE_DRAG_NOTICE);
+    expect(onnotice).toHaveBeenCalledWith("not supported");
     expect(console.error).toHaveBeenCalled();
     expect(startCalls()).toHaveLength(0);
     expect(nativeDragInFlight()).toBe(false);

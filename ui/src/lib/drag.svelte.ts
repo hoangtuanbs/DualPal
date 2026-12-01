@@ -45,7 +45,6 @@ export function fromKeyboard(_e: MouseEvent) {
 
 /** Remote items larger than this are not staged (the backend enforces it too). */
 export const NATIVE_DRAG_CAP = 100 * 1024 * 1024;
-export const REMOTE_DRAG_NOTICE = "Folders on servers can't be dragged out yet; copy them to this computer first";
 export const TOO_LARGE_DRAG_NOTICE = "Too large to drag out; copy them to this computer first";
 export const STAGING_NOTICE = "Preparing files to drag…";
 /** Clears the in-flight flag if the drag result is missing or unusable. */
@@ -130,6 +129,8 @@ export async function startNativeDrag(
   onnotice: (message: string) => void,
 ): Promise<void> {
   if (nativeInFlight || items.length === 0) return;
+  clearTimeout(clearTimer);
+  clearTimer = undefined;
   nativeInFlight = true;
   let released = false;
   const onRelease = () => (released = true);
@@ -146,7 +147,7 @@ export async function startNativeDrag(
       paths = await api.dragStage(stageLocations(items, source));
     } catch (e) {
       console.error("native drag failed", e);
-      onnotice(source.fs === "local" ? errorMessage(e) : REMOTE_DRAG_NOTICE);
+      onnotice(errorMessage(e));
       return;
     }
     if (!shouldStartStagedDrag({ released, paths })) return;
