@@ -2,6 +2,7 @@
 //! checked by reading them back through the archive reader.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -242,4 +243,127 @@ fn compress_without_a_format_is_zip() {
         }
     ));
     assert_eq!(serde_json::to_value(ArchiveFormat::TarGz).unwrap(), "tarGz");
+}
+
+/// Pseudo-random bytes, so the encoder has real work to do.
+fn noise(n: usize) -> Vec<u8> {
+    let mut x = 0x2545_f491u32;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+/// Starts compressing `sources`, runs `change` once the encoder is part-way
+/// through, and returns the finished operation.
+async fn compress_while(
+    sources: Vec<Location>,
+    out: &Path,
+    format: ArchiveFormat,
+    change: impl FnOnce(),
+) -> dualpal_core::OperationInfo {
+    let q = local_queue();
+    let mut rx = q.subscribe();
+    let id = q.enqueue(Operation::Compress {
+        sources,
+        destination: loc(out),
+        format,
+    });
+    while let Ok(info) = rx.recv().await {
+        if info.id == id && info.status == OperationStatus::Running && info.progress.bytes_done > 0
+        {
+            change();
+            break;
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(60), q.wait(id))
+        .await
+        .expect("the operation finishes")
+        .expect("operation known")
+}
+
+const FORMATS: [(ArchiveFormat, &str); 2] = [
+    (ArchiveFormat::TarGz, ".tar.gz"),
+    (ArchiveFormat::SevenZ, ".7z"),
+];
+
+/// A file that is shorter than when it was listed fails the job, and no
+/// archive is left behind.
+#[tokio::test]
+async fn a_file_that_shrinks_while_archived_fails_the_job() {
+    for (format, ext) in FORMATS {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("shrinking.bin");
+        std::fs::write(&src, noise(8 * 1024 * 1024)).unwrap();
+        let out = tmp.path().join(format!("shrunk{ext}"));
+
+        let info = compress_while(vec![loc(&src)], &out, format, || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+        })
+        .await;
+        assert_eq!(info.status, OperationStatus::Failed, "{ext}");
+        assert!(!out.exists(), "{ext}: no archive is left behind");
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "{ext}: only the source is left"
+        );
+    }
+}
+
+/// A file that grew after it was listed fails the job rather than being
+/// archived short or with data its header does not account for.
+#[tokio::test]
+async fn a_file_that_grows_while_archived_fails_the_job() {
+    for (format, ext) in FORMATS {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("growing.bin");
+        std::fs::write(&src, noise(8 * 1024 * 1024)).unwrap();
+        let out = tmp.path().join(format!("grown{ext}"));
+
+        let info = compress_while(vec![loc(&src)], &out, format, || {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&src)
+                .unwrap()
+                .write_all(&noise(1024 * 1024))
+                .unwrap();
+        })
+        .await;
+        assert_eq!(info.status, OperationStatus::Failed, "{ext}");
+        assert!(!out.exists(), "{ext}: no archive is left behind");
+    }
+}
+
+/// An empty file that has data by the time it is archived fails the job
+/// (7z stores empty files without a data stream, so this is the check that
+/// keeps their data from being dropped silently).
+#[tokio::test]
+async fn an_empty_file_that_gains_data_fails_the_job() {
+    for (format, ext) in FORMATS {
+        let tmp = tempfile::tempdir().unwrap();
+        // The sources are encoded in order, so the big file is being
+        // archived when the empty one, listed as empty, gains data.
+        let big = tmp.path().join("big.bin");
+        std::fs::write(&big, noise(8 * 1024 * 1024)).unwrap();
+        let empty = tmp.path().join("empty.txt");
+        std::fs::write(&empty, "").unwrap();
+        let out = tmp.path().join(format!("gained{ext}"));
+
+        let info = compress_while(vec![loc(&big), loc(&empty)], &out, format, || {
+            std::fs::write(&empty, "late data").unwrap()
+        })
+        .await;
+        assert_eq!(info.status, OperationStatus::Failed, "{ext}");
+        assert!(!out.exists(), "{ext}: no archive is left behind");
+    }
 }

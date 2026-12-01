@@ -13,6 +13,7 @@ use dualpal_core::{
 };
 use dualpal_testkit::MemFs;
 use tokio::io::AsyncReadExt;
+use zip::unstable::write::FileOptionsExt;
 
 /// The files every test archive holds (folders are implied by the paths).
 const FILES: &[(&str, &[u8])] = &[
@@ -1084,4 +1085,157 @@ async fn passwords_reach_the_registry_and_plain_archives_ignore_them() {
         .await
         .unwrap();
     check_contents(fs.as_ref()).await;
+}
+
+/// A zip of `files`, each encrypted with the legacy ZipCrypto of `password`.
+fn make_zip_crypto(path: &Path, files: &[(&str, &[u8])], password: &str) {
+    let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .with_deprecated_encryption(password.as_bytes())
+        .unwrap();
+    for (name, data) in files {
+        w.start_file(*name, opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap();
+}
+
+/// A zip with a plain entry and an AES-encrypted one, both with data.
+fn make_zip_mixed(path: &Path, password: &str) {
+    let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let plain = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let locked = plain.with_aes_encryption(zip::AesMode::Aes256, password);
+    w.start_file("plain.txt", plain).unwrap();
+    w.write_all(b"plain text").unwrap();
+    w.start_file("locked.txt", locked).unwrap();
+    w.write_all(b"locked text").unwrap();
+    w.finish().unwrap();
+}
+
+/// A zip of ZipCrypto entries: no password is refused by kind, a wrong one
+/// too, and the right one lists and reads the files.
+#[tokio::test]
+async fn zip_crypto_password_opens_and_wrong_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Registry::with_local();
+    let path = tmp.path().join("legacy.zip");
+    make_zip_crypto(&path, FILES, "secret");
+    let scratch = tmp.path().join("scratch");
+
+    assert_error_kind(
+        open_with(&registry, &path, &scratch, None).await,
+        "passwordRequired",
+    );
+    assert_error_kind(
+        open_with(&registry, &path, &scratch, Some("hunter2")).await,
+        "wrongPassword",
+    );
+    let fs = open_with(&registry, &path, &scratch, Some("secret"))
+        .await
+        .unwrap();
+    check_contents(fs.as_ref()).await;
+}
+
+/// A zip mixing a plain and an encrypted entry: the password lists both
+/// and reads both, and the plain entry is not garbled by the password.
+#[tokio::test]
+async fn zip_mixing_plain_and_encrypted_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Registry::with_local();
+    let path = tmp.path().join("mixed.zip");
+    make_zip_mixed(&path, "secret");
+    let scratch = tmp.path().join("scratch");
+
+    assert_error_kind(
+        open_with(&registry, &path, &scratch, None).await,
+        "passwordRequired",
+    );
+    assert_error_kind(
+        open_with(&registry, &path, &scratch, Some("hunter2")).await,
+        "wrongPassword",
+    );
+    let fs = open_with(&registry, &path, &scratch, Some("secret"))
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&fs.list("/").await.unwrap()),
+        ["locked.txt", "plain.txt"]
+    );
+    assert_eq!(
+        read_all(fs.as_ref(), "/plain.txt").await.unwrap(),
+        b"plain text"
+    );
+    assert_eq!(
+        read_all(fs.as_ref(), "/locked.txt").await.unwrap(),
+        b"locked text"
+    );
+}
+
+/// A password retry for a download on a server reuses the download: one
+/// scratch folder holds it through a wrong attempt and the right one.
+#[tokio::test]
+async fn password_retry_reuses_the_download() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Arc::new(Registry::with_local());
+    let server = MemFs::new("mem");
+    let local = tmp.path().join("locked.zip");
+    make_zip_aes(&local, FILES, "secret");
+    server.seed_dir("/pub");
+    server.seed_file("/pub/locked.zip", std::fs::read(&local).unwrap());
+    registry.register(Arc::new(server));
+    let queue = dualpal_testkit::queue(registry.clone());
+    let scratch = tmp.path().join("scratch");
+    let archives = Archives::new(registry.clone(), queue, scratch.clone());
+    let loc = Location::new("mem", "/pub/locked.zip");
+    let cancel = CancellationToken::new();
+    let folders = || std::fs::read_dir(&scratch).unwrap().count();
+
+    let download = archives
+        .download(&loc, &cancel, no_progress())
+        .await
+        .unwrap();
+    assert_eq!(folders(), 1);
+    assert_error_kind(
+        archives
+            .open_download(&download, &cancel, no_progress(), None)
+            .await,
+        "passwordRequired",
+    );
+    assert_error_kind(
+        archives
+            .open_download(&download, &cancel, no_progress(), Some("hunter2".into()))
+            .await,
+        "wrongPassword",
+    );
+    assert_eq!(folders(), 1, "a retry downloads again");
+    let fs = archives
+        .open_download(&download, &cancel, no_progress(), Some("secret".into()))
+        .await
+        .unwrap();
+    check_contents(fs.as_ref()).await;
+}
+
+/// The 7z password check stops when the open is cancelled.
+#[tokio::test]
+async fn sevenz_password_check_honours_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Registry::with_local();
+    let path = tmp.path().join("locked.7z");
+    make_7z_aes(&path, FILES, "secret", false);
+    let loc = Location::new(LocalFs::ID, path.to_string_lossy());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let r = open_archive(
+        &registry,
+        &loc,
+        "archive:cancel".into(),
+        &tmp.path().join("scratch"),
+        &cancel,
+        no_progress(),
+        Some("secret".into()),
+    )
+    .await;
+    assert_error_kind(r, "cancelled");
 }

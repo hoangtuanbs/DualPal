@@ -238,6 +238,8 @@ struct Archive {
     sink: Box<Sink>,
     /// A password was given: a password UnRAR asks for again is wrong.
     password: bool,
+    /// The current entry is encrypted (set by [`Archive::next`]).
+    entry_encrypted: bool,
 }
 
 impl Archive {
@@ -308,6 +310,7 @@ impl Archive {
             flags,
             sink,
             password: password_given,
+            entry_encrypted: false,
         };
         if archive.flags & native::ROADF_ENCHEADERS != 0 && password.is_none() {
             return Err(RarError::Password);
@@ -342,7 +345,10 @@ impl Archive {
             )
         };
         match code {
-            native::ERAR_SUCCESS => Ok(Some(h)),
+            native::ERAR_SUCCESS => {
+                self.entry_encrypted = h.flags & native::RHDF_ENCRYPTED != 0;
+                Ok(Some(h))
+            }
             native::ERAR_END_ARCHIVE => Ok(None),
             native::ERAR_BAD_PASSWORD | native::ERAR_MISSING_PASSWORD => Err(self.refused()),
             // A wrong password decrypts the headers to garbage, which UnRAR
@@ -375,6 +381,10 @@ impl Archive {
             || code == native::ERAR_MISSING_PASSWORD
         {
             Err(self.refused())
+        } else if code == native::ERAR_BAD_DATA && self.password && self.entry_encrypted {
+            // A RAR 4 file decrypts to garbage with a wrong password, which
+            // fails its checksum.
+            Err(RarError::WrongPassword)
         } else if code == native::ERAR_UNKNOWN || code == native::ERAR_EWRITE {
             // A callback returning -1 shows up as one of these.
             Err(RarError::Stopped)

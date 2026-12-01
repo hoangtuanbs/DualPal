@@ -605,8 +605,17 @@
 
   // ---- master password ----------------------------------------------------------
 
-  /** Ask for a password; null when cancelled. */
-  async function askPassword(title: string, message: string, confirmLabel: string): Promise<string | null> {
+  /** The last password prompt asked for; the next one waits until it is answered. */
+  let passwordTurn: Promise<unknown> = Promise.resolve();
+
+  /** Ask for a password; null when cancelled. Prompts queue, so one never replaces another. */
+  function askPassword(title: string, message: string, confirmLabel: string): Promise<string | null> {
+    const run = passwordTurn.then(() => showPasswordPrompt(title, message, confirmLabel));
+    passwordTurn = run.catch(() => null);
+    return run;
+  }
+
+  async function showPasswordPrompt(title: string, message: string, confirmLabel: string): Promise<string | null> {
     passwordPrompt = null;
     await tick();
     promptSerial++;

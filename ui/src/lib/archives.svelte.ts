@@ -55,6 +55,16 @@ export function setArchivePasswordPrompt(f: (name: string, wrong: boolean) => Pr
   askPassword = f;
 }
 
+/** Prompts are shown one at a time: each waits for the prompts asked before
+ *  it, so a prompt is never replaced while its caller still waits for it. */
+let promptQueue: Promise<unknown> = Promise.resolve();
+
+function askQueued(name: string, wrong: boolean): Promise<string | null> {
+  const run = promptQueue.then(() => askPassword(name, wrong));
+  promptQueue = run.catch(() => null);
+  return run;
+}
+
 /** Open the archive file at `source` and remember it. When the archive is
  *  password-protected, asks for the password and tries again, until it is
  *  right or the person cancels (the error then has kind "cancelled"). */
@@ -66,7 +76,7 @@ export async function openArchive(source: Location, name: string): Promise<Opene
     } catch (e) {
       const kind = errorKind(e);
       if (kind !== "passwordRequired" && kind !== "wrongPassword") throw e;
-      password = (await askPassword(name, kind === "wrongPassword")) ?? undefined;
+      password = (await askQueued(name, kind === "wrongPassword")) ?? undefined;
       if (password === undefined) throw { kind: "cancelled", message: "Cancelled" };
     }
   }

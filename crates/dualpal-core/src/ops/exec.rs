@@ -986,12 +986,14 @@ impl Job {
         } else {
             part_path(dst_fs.as_ref(), &dest.path)
         };
-        let writer = dst_fs.open_write(&part).await?;
         let result: Result<()> = async {
             match format {
-                ArchiveFormat::Zip => self.write_zip(writer, &items, &dest.path).await?,
+                ArchiveFormat::Zip => {
+                    let writer = dst_fs.open_write(&part).await?;
+                    self.write_zip(writer, &items, &dest.path).await?;
+                }
                 _ => {
-                    self.write_archive(writer, format, items, &dest.path)
+                    self.write_archive(dst_fs.as_ref(), &part, format, items, &dest.path)
                         .await?
                 }
             }
@@ -1073,21 +1075,23 @@ impl Job {
 
     /// Writes a tar.gz or 7z archive for `compress`. The encoders read and
     /// write synchronously, so they run on a blocking thread, which reads the
-    /// sources through the runtime and writes a local temporary file. That
-    /// file is then copied into `writer`.
+    /// sources through the runtime and writes a private local temporary file.
+    /// Only once that is complete is `part` opened on the destination, and the
+    /// temporary file is copied into it.
     async fn write_archive(
         &self,
-        writer: Writer,
+        dst_fs: &dyn FileSystem,
+        part: &str,
         format: ArchiveFormat,
         items: Vec<(Fs, Entry, String)>,
         dest: &str,
     ) -> Result<()> {
         let tmp = std::env::temp_dir().join(format!("dualpal-{}.archive", Uuid::new_v4()));
+        let file = create_private(&tmp).map_err(|err| Error::io(dest, err))?;
         let bytes = Arc::new(AtomicU64::new(0));
         let files = Arc::new(AtomicU64::new(0));
         let job = EncodeJob {
             items,
-            out: tmp.clone(),
             format,
             dest: dest.to_string(),
             handle: tokio::runtime::Handle::current(),
@@ -1095,7 +1099,7 @@ impl Job {
             bytes: bytes.clone(),
             files: files.clone(),
         };
-        let mut task = tokio::task::spawn_blocking(move || encode(job));
+        let mut task = tokio::task::spawn_blocking(move || encode(job, file));
         let encoded = loop {
             tokio::select! {
                 joined = &mut task => break joined,
@@ -1111,13 +1115,23 @@ impl Job {
                 path: dest.to_string(),
                 source: std::io::Error::other(e),
             })??;
-            self.prog().bytes_done = bytes.load(Ordering::Relaxed);
             self.prog().files_done = files.load(Ordering::Relaxed);
             let mut local = tokio::fs::File::open(&tmp)
                 .await
                 .map_err(|err| Error::io(dest, err))?;
-            let mut writer = writer;
+            let len = local
+                .metadata()
+                .await
+                .map_err(|err| Error::io(dest, err))?
+                .len();
+            // The copy reports the temporary file's bytes against the total
+            // of the sources, so the bar moves and reaches 100% only once
+            // the archive is in place.
+            let total = self.prog().bytes_total;
+            self.prog().bytes_done = 0;
+            let mut writer = dst_fs.open_write(part).await?;
             let mut buf = vec![0u8; CHUNK];
+            let mut copied = 0u64;
             loop {
                 self.check()?;
                 let n = local
@@ -1131,11 +1145,18 @@ impl Job {
                     .write_all(&buf[..n])
                     .await
                     .map_err(|err| Error::io(dest, err))?;
+                copied += n as u64;
+                if len > 0 {
+                    self.prog().bytes_done = (total as u128 * copied as u128 / len as u128) as u64;
+                }
+                self.emit(false);
             }
             writer
                 .shutdown()
                 .await
                 .map_err(|err| Error::io(dest, err))?;
+            self.prog().bytes_done = total;
+            self.emit(true);
             Ok(())
         }
         .await;
@@ -1295,13 +1316,10 @@ fn check_name(dst_fs: &Fs, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// ZIP timestamp. The format has no time zone and, by convention, stores
-/// local time — which is what unzip tools show.
-/// What a blocking archive encoder needs: the entries, the local file to
-/// write, and the runtime to read the sources through.
+/// What a blocking archive encoder needs: the entries, the format and the
+/// runtime to read the sources through.
 struct EncodeJob {
     items: Vec<(Fs, Entry, String)>,
-    out: std::path::PathBuf,
     format: ArchiveFormat,
     dest: String,
     handle: tokio::runtime::Handle,
@@ -1310,11 +1328,25 @@ struct EncodeJob {
     files: Arc<AtomicU64>,
 }
 
-/// Runs on a blocking thread: writes the whole archive to `job.out`.
-fn encode(job: EncodeJob) -> Result<()> {
+/// Creates a temporary file that only the current user can read. On Unix it
+/// is made with mode 0600 and must not exist yet, so a file another user
+/// planted in the shared temporary directory is never written to.
+fn create_private(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Runs on a blocking thread: writes the whole archive to `file`.
+fn encode(job: EncodeJob, file: std::fs::File) -> Result<()> {
     let result = match job.format {
-        ArchiveFormat::TarGz => write_tar_gz(&job),
-        ArchiveFormat::SevenZ => write_7z(&job),
+        ArchiveFormat::TarGz => write_tar_gz(&job, file),
+        ArchiveFormat::SevenZ => write_7z(&job, file),
         ArchiveFormat::Zip => unreachable!("ZIP archives are streamed, not encoded here"),
     };
     match result {
@@ -1367,10 +1399,83 @@ impl std::io::Read for SourceReader {
     }
 }
 
-fn write_tar_gz(job: &EncodeJob) -> Result<()> {
+/// Reads exactly the `size` bytes a file was listed with. The header written
+/// for the entry carries that size, so a file that changed since it was
+/// listed (more data, or less) must fail the job instead of producing an
+/// archive that disagrees with its own headers.
+struct ExactSource<'a> {
+    inner: &'a mut SourceReader,
+    left: u64,
+    changed: bool,
+}
+
+impl<'a> ExactSource<'a> {
+    fn new(inner: &'a mut SourceReader, size: u64) -> Self {
+        Self {
+            inner,
+            left: size,
+            changed: false,
+        }
+    }
+
+    fn changed(&mut self) -> std::io::Error {
+        self.changed = true;
+        std::io::Error::other("the file changed while it was being archived")
+    }
+
+    /// Checks, once the encoder is done with the entry, that the whole listed
+    /// size was read and that no data follows it.
+    fn check_end(&mut self, path: &str) -> Result<()> {
+        if self.left != 0 {
+            self.changed = true;
+            return Err(Error::Io {
+                path: path.to_string(),
+                source: std::io::Error::other("the file changed while it was being archived"),
+            });
+        }
+        let mut probe = [0u8; 1];
+        let n = std::io::Read::read(self.inner, &mut probe).map_err(|err| Error::io(path, err))?;
+        if n != 0 {
+            self.changed = true;
+            return Err(Error::Io {
+                path: path.to_string(),
+                source: std::io::Error::other("the file changed while it was being archived"),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Read for ExactSource<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.left == 0 {
+            // Past the listed size: any further data means the file grew.
+            let mut probe = [0u8; 1];
+            return if std::io::Read::read(self.inner, &mut probe)? == 0 {
+                Ok(0)
+            } else {
+                Err(self.changed())
+            };
+        }
+        let max = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let n = std::io::Read::read(self.inner, &mut buf[..max])?;
+        if n == 0 {
+            // The file ended before the listed size: it shrank.
+            return Err(self.changed());
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+fn write_tar_gz(job: &EncodeJob, file: std::fs::File) -> Result<()> {
     use std::io::Write as _;
 
-    let file = std::fs::File::create(&job.out).map_err(|e| job.io_err(e))?;
     let gz = flate2::write::GzEncoder::new(
         std::io::BufWriter::new(file),
         flate2::Compression::default(),
@@ -1390,11 +1495,22 @@ fn write_tar_gz(job: &EncodeJob) -> Result<()> {
             tar.append_data(&mut header, name.trim_end_matches('/'), std::io::empty())
                 .map_err(|err| job.io_err(err))?;
         } else {
-            let reader = job.open(fs, e)?;
+            let mut reader = job.open(fs, e)?;
+            let mut source = ExactSource::new(&mut reader, e.size);
             header.set_entry_type(tar::EntryType::Regular);
             header.set_size(e.size);
-            tar.append_data(&mut header, name, reader)
-                .map_err(|err| job.io_err(err))?;
+            tar.append_data(&mut header, name, &mut source)
+                .map_err(|err| {
+                    if source.changed {
+                        Error::Io {
+                            path: e.path.clone(),
+                            source: err,
+                        }
+                    } else {
+                        job.io_err(err)
+                    }
+                })?;
+            source.check_end(&e.path)?;
             job.files.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1405,11 +1521,10 @@ fn write_tar_gz(job: &EncodeJob) -> Result<()> {
     Ok(())
 }
 
-fn write_7z(job: &EncodeJob) -> Result<()> {
+fn write_7z(job: &EncodeJob, file: std::fs::File) -> Result<()> {
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
     use std::time::{Duration, UNIX_EPOCH};
 
-    let file = std::fs::File::create(&job.out).map_err(|e| job.io_err(e))?;
     let sevenz_err = |e: sevenz_rust2::Error| Error::Io {
         path: job.dest.clone(),
         source: std::io::Error::other(e),
@@ -1442,16 +1557,31 @@ fn write_7z(job: &EncodeJob) -> Result<()> {
                 .map_err(sevenz_err)?;
             continue;
         }
-        // Empty files carry no data stream, as 7-Zip writes them.
+        let mut reader = job.open(fs, e)?;
+        let mut source = ExactSource::new(&mut reader, e.size);
+        // Empty files carry no data stream, as 7-Zip writes them. Such a file
+        // must still be checked: if it has data now, it grew.
         if e.size == 0 {
+            source.check_end(&e.path)?;
             archive
                 .push_archive_entry::<std::io::Empty>(entry, None)
                 .map_err(sevenz_err)?;
         } else {
-            let reader = job.open(fs, e)?;
             archive
-                .push_archive_entry(entry, Some(reader))
-                .map_err(sevenz_err)?;
+                .push_archive_entry(entry, Some(&mut source))
+                .map_err(|err| {
+                    if source.changed {
+                        Error::Io {
+                            path: e.path.clone(),
+                            source: std::io::Error::other(
+                                "the file changed while it was being archived",
+                            ),
+                        }
+                    } else {
+                        sevenz_err(err)
+                    }
+                })?;
+            source.check_end(&e.path)?;
         }
         job.files.fetch_add(1, Ordering::Relaxed);
     }
@@ -1460,6 +1590,8 @@ fn write_7z(job: &EncodeJob) -> Result<()> {
     Ok(())
 }
 
+/// ZIP timestamp. The format has no time zone and, by convention, stores
+/// local time — which is what unzip tools show.
 fn zip_date(ms: i64) -> async_zip::ZipDateTime {
     use chrono::{Datelike, TimeZone, Timelike};
     let t = chrono::Local
