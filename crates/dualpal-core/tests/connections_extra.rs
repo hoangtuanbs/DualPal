@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use dualpal_core::connections::{
-    Connection, Connections, Endpoint, MemorySecrets, RemoteFavorite, SecretStore, SshAuth,
+    Connection, Connections, Endpoint, JumpHost, MemorySecrets, RemoteFavorite, SecretStore,
+    SshAuth,
 };
 use dualpal_testkit::FailingSecrets;
 
@@ -16,6 +17,7 @@ fn sftp(id: &str, auth: SshAuth) -> Connection {
             port: 22,
             user: "me".into(),
             auth,
+            jumps: Vec::new(),
         },
         initial_path: None,
         favorites: vec![],
@@ -176,4 +178,89 @@ fn secret_store_failure_surfaces() {
     // Nothing was written to disk with the secret in it.
     let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(!on_disk.contains("plaintext-secret"));
+}
+
+fn sftp_with_jumps(jumps: Vec<JumpHost>) -> Connection {
+    let mut c = sftp("jump", SshAuth::Agent);
+    if let Endpoint::Sftp { jumps: j, .. } = &mut c.endpoint {
+        *j = jumps;
+    }
+    c
+}
+
+fn jump(host: &str, auth: SshAuth) -> JumpHost {
+    JumpHost {
+        host: host.into(),
+        port: 22,
+        user: "hop".into(),
+        auth,
+    }
+}
+
+/// CON-JUMP-1 — a jump host with a password is refused; an empty jump host
+/// name or a zero port is refused too; agent and key file jumps are fine.
+#[test]
+fn jump_hosts_are_validated() {
+    let c = Connections::in_memory(Arc::new(MemorySecrets::default()));
+    let with_password = sftp_with_jumps(vec![jump("bastion", SshAuth::Password)]);
+    assert!(c.save(with_password, None).is_err());
+    let empty_host = sftp_with_jumps(vec![jump("  ", SshAuth::Agent)]);
+    assert!(c.save(empty_host, None).is_err());
+    let zero_port = sftp_with_jumps(vec![JumpHost {
+        port: 0,
+        ..jump("bastion", SshAuth::Agent)
+    }]);
+    assert!(c.save(zero_port, None).is_err());
+    let good = sftp_with_jumps(vec![
+        jump("bastion", SshAuth::Agent),
+        jump(
+            "inner",
+            SshAuth::KeyFile {
+                path: "~/.ssh/id_ed25519".into(),
+            },
+        ),
+    ]);
+    assert!(c.save(good, None).is_ok());
+}
+
+/// CON-JUMP-2 — an endpoint saved before jump hosts existed loads with none,
+/// and an endpoint without jumps does not write the field.
+#[test]
+fn jumps_are_backward_compatible_in_json() {
+    let old =
+        r#"{"type":"sftp","host":"example.com","port":22,"user":"me","auth":{"method":"agent"}}"#;
+    let endpoint: Endpoint = serde_json::from_str(old).unwrap();
+    match &endpoint {
+        Endpoint::Sftp { jumps, .. } => assert!(jumps.is_empty()),
+        other => panic!("unexpected endpoint {other:?}"),
+    }
+    let json = serde_json::to_string(&endpoint).unwrap();
+    assert!(
+        !json.contains("jumps"),
+        "empty jumps must not be written: {json}"
+    );
+
+    let with = sftp_with_jumps(vec![jump("bastion", SshAuth::Agent)]).endpoint;
+    let json = serde_json::to_string(&with).unwrap();
+    assert!(json.contains("\"jumps\""), "{json}");
+    let back: Endpoint = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, with);
+}
+
+/// CON-JUMP-5 — a jump host that cannot be reached is named in the error,
+/// and nothing is tried on the target. Needs no network: port 1 refuses.
+#[tokio::test]
+async fn unreachable_jump_host_is_named_in_the_error() {
+    let mut c = sftp_with_jumps(vec![jump("127.0.0.1", SshAuth::Agent)]);
+    if let Endpoint::Sftp { jumps, port, .. } = &mut c.endpoint {
+        jumps[0].port = 1;
+        *port = 2;
+    }
+    let err = dualpal_core::connections::connect(&c, None, Default::default())
+        .await
+        .err()
+        .expect("connecting must fail");
+    let text = err.to_string();
+    assert!(text.contains("127.0.0.1:1"), "{text}");
+    assert!(!text.contains("127.0.0.1:2"), "{text}");
 }

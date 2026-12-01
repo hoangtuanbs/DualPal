@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { api, errorMessage, withUnlock, type Connection, type FtpSecurity, type SshConfigHost } from "./api";
+  import { api, errorMessage, withUnlock, type Connection, type FtpSecurity, type JumpHost, type SshConfigHost } from "./api";
+  import { formatJumpHosts, keepJumpAuth, parseJumpHosts } from "./jumpHosts";
 
   /** Add or edit an SFTP, FTP/FTPS, WebDAV or S3 connection. */
   let {
@@ -94,6 +95,17 @@
   }
   let method = $state<"password" | "keyFile" | "agent">(sftp0?.auth.method ?? "password");
   let keyPath = $state(sftp0?.auth.method === "keyFile" ? sftp0.auth.path : "~/.ssh/id_ed25519");
+  // Jump hosts (ProxyJump), typed as "[user@]host[:port], ..."
+  let jumpText = $state(formatJumpHosts(sftp0?.jumps ?? []));
+  /** The jump hosts this dialog started with (saved or from ~/.ssh/config): their key files are kept. */
+  let knownJumps = $state<JumpHost[]>(sftp0?.jumps ?? []);
+  const JUMP_ERROR = "Jump host must look like user@host or host:port";
+  const jumpInvalid = $derived(
+    type === "sftp" &&
+      jumpText.trim() !== "" &&
+      jumpText.trim().toLowerCase() !== "none" &&
+      parseJumpHosts(jumpText).length === 0,
+  );
   // S3
   let bucket = $state(s30?.bucket ?? "");
   let region = $state(s30?.region ?? "us-east-1");
@@ -136,6 +148,8 @@
     host = h.hostName;
     if (h.user) user = h.user;
     port = h.port ?? 22;
+    knownJumps = h.jumps ?? [];
+    jumpText = formatJumpHosts(knownJumps);
     if (h.identityFile) {
       method = "keyFile";
       keyPath = h.identityFile;
@@ -148,6 +162,7 @@
     if (type === "sftp" || type === "ftp") splitUserHost();
     const fallbackName =
       type === "s3" ? bucket.trim() : type === "webDav" ? url.trim().replace(/^https?:\/\//i, "").split("/")[0] : host.trim();
+    const jumps = type === "sftp" ? keepJumpAuth(parseJumpHosts(jumpText), knownJumps) : [];
     return {
       id: start?.id ?? "",
       name: name.trim() || fallbackName,
@@ -161,6 +176,8 @@
               port: Number(port) || 22,
               user: user.trim(),
               auth: method === "keyFile" ? { method, path: keyPath.trim() } : { method },
+              // Omitted when empty, so saved servers without jump hosts stay as they were.
+              ...(jumps.length > 0 ? { jumps } : {}),
             }
           : type === "ftp"
             ? {
@@ -184,6 +201,8 @@
   }
 
   async function save(connect: boolean) {
+    // The inline error under the Jump host field says why.
+    if (jumpInvalid) return;
     busy = true;
     error = null;
     try {
@@ -272,6 +291,19 @@
           spellcheck="false"
         />
       </label>
+    {/if}
+    {#if type === "sftp"}
+      <label class="row">
+        <span>Jump host</span>
+        <input bind:value={jumpText} placeholder="bastion.example:2222" autocapitalize="off" spellcheck="false" />
+      </label>
+      {#if jumpInvalid}
+        <p class="field-error">{JUMP_ERROR}</p>
+      {:else}
+        <p class="hint">
+          Used like ssh's ProxyJump. Enter one or more hosts, separated by commas. Only SSH key or agent sign-in works on jump hosts.
+        </p>
+      {/if}
     {/if}
     {#if type === "ftp"}
       <label class="row">
@@ -495,6 +527,11 @@
     margin: 0;
     color: var(--danger);
   }
+  .field-error {
+    margin: 0 0 0 130px;
+    font-size: 12px;
+    color: var(--danger);
+  }
   .buttons {
     display: flex;
     justify-content: flex-end;
@@ -521,7 +558,8 @@
       text-align: left;
     }
     .check,
-    .hint {
+    .hint,
+    .field-error {
       margin-left: 0;
     }
   }

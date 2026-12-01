@@ -201,6 +201,7 @@ fn connections_keep_secrets_out_of_the_file() {
                     port: 22,
                     user: "deploy".into(),
                     auth: SshAuth::Password,
+                    jumps: Vec::new(),
                 },
                 initial_path: None,
                 favorites: vec![],
@@ -370,6 +371,7 @@ async fn sftp_backend_against_a_real_server() {
             port: port.parse().unwrap(),
             user: user.into(),
             auth: SshAuth::KeyFile { path: key.clone() },
+            jumps: Vec::new(),
         },
         initial_path: None,
         favorites: vec![],
@@ -444,6 +446,7 @@ async fn sftp_backend_against_a_real_server() {
             port: port.parse().unwrap(),
             user: user.into(),
             auth: SshAuth::Password,
+            jumps: Vec::new(),
         },
         ..conn.clone()
     };

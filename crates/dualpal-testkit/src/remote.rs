@@ -48,6 +48,7 @@ pub async fn sftp_from_env() -> Option<TestFs> {
             port: port.parse().ok()?,
             user: user.into(),
             auth: SshAuth::KeyFile { path: key },
+            jumps: Vec::new(),
         },
         initial_path: None,
         favorites: vec![],

@@ -17,6 +17,7 @@ fn sftp_conn(host: &str, port: u16, user: &str, auth: SshAuth) -> Connection {
             port,
             user: user.into(),
             auth,
+            jumps: Vec::new(),
         },
         initial_path: None,
         favorites: vec![],

@@ -252,10 +252,18 @@ export interface Favorite {
 
 export type SshAuth = { method: "password" } | { method: "keyFile"; path: string } | { method: "agent" };
 
+/** A jump host (ProxyJump) the SSH connection goes through first. */
+export interface JumpHost {
+  host: string;
+  port: number;
+  user: string;
+  auth: SshAuth;
+}
+
 export type FtpSecurity = "none" | "explicit" | "implicit";
 
 export type Endpoint =
-  | { type: "sftp"; host: string; port: number; user: string; auth: SshAuth }
+  | { type: "sftp"; host: string; port: number; user: string; auth: SshAuth; jumps?: JumpHost[] }
   | { type: "ftp"; host: string; port: number; user: string; security: FtpSecurity }
   | { type: "webDav"; url: string; user: string }
   | {
@@ -314,6 +322,8 @@ export interface SshConfigHost {
   user: string | null;
   port: number | null;
   identityFile: string | null;
+  /** ProxyJump hosts from the config; empty when there are none. */
+  jumps: JumpHost[];
 }
 
 export type EditStatus = "watching" | "uploading" | "uploaded" | "failed" | "conflict" | "stopped";

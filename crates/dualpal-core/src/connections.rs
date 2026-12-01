@@ -35,6 +35,18 @@ pub enum SshAuth {
     Agent,
 }
 
+/// An SSH server to pass through on the way to an SFTP server (OpenSSH
+/// `ProxyJump`). It can only sign in with the agent or a key file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JumpHost {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// Only `Agent` or `KeyFile` are allowed for a jump host (validation rejects Password).
+    pub auth: SshAuth,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -47,6 +59,10 @@ pub enum Endpoint {
         port: u16,
         user: String,
         auth: SshAuth,
+        /// Jump hosts in order: the first is reached directly, and the last
+        /// is the hop the target server is reached through. Empty means direct.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        jumps: Vec<JumpHost>,
     },
     Ftp {
         host: String,
@@ -122,12 +138,29 @@ impl Connection {
         }
         match &self.endpoint {
             Endpoint::Sftp {
-                host, user, port, ..
+                host,
+                user,
+                port,
+                jumps,
+                ..
             } => {
                 if host.trim().is_empty() || user.trim().is_empty() || *port == 0 {
                     return Err(Error::Invalid(
                         "SFTP needs a server, a port and a user name".into(),
                     ));
+                }
+                for jump in jumps {
+                    if jump.host.trim().is_empty() || jump.port == 0 {
+                        return Err(Error::Invalid(
+                            "each jump host needs a server and a port".into(),
+                        ));
+                    }
+                    if matches!(jump.auth, SshAuth::Password) {
+                        return Err(Error::Invalid(
+                            "a jump host cannot sign in with a password (use the agent or a key file)"
+                                .into(),
+                        ));
+                    }
                 }
             }
             Endpoint::Ftp { host, port, .. } => {
@@ -372,6 +405,7 @@ pub async fn connect(
             port,
             user,
             auth,
+            jumps,
         } => {
             let fs = SftpFs::connect(
                 conn.fs_id(),
@@ -384,6 +418,7 @@ pub async fn connect(
                     secret,
                     trust_fingerprint: opts.trust_fingerprint,
                     known_hosts: opts.known_hosts,
+                    jumps: jumps.clone(),
                 },
             )
             .await?;
