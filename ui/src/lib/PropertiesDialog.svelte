@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, type Entry, type Location, type Operation } from "./api";
+  import { api, errorMessage, type Entry, type Location, type Operation } from "./api";
   import { formatBytes, formatDate } from "./format";
   import {
     BITS,
@@ -36,6 +36,10 @@
   // ---- what the item is now (read on open, and compared on Apply) ----------
   let owner = $state<OwnerIds | null>(null);
   let ownerState = $state<"loading" | "none" | "ready" | "error">("loading");
+  let ownerError = $state("");
+  // SFTP's owner change follows a link to its target, while the owner shown
+  // is the link's own, so a link's owner is only shown there, not changed.
+  const ownerEditable = $derived(!(entry.symlink && fs !== "local"));
   $effect(() => {
     const l = loc;
     api.ownership(l).then(
@@ -44,8 +48,9 @@
         owner = o;
         ownerState = o ? "ready" : "none";
       },
-      () => {
+      (e) => {
         ownerState = "error";
+        ownerError = errorMessage(e);
       },
     );
   });
@@ -60,6 +65,12 @@
   let uidText = $state("");
   let gidText = $state("");
   let error = $state("");
+  let firstField: HTMLInputElement | undefined = $state();
+
+  // Start on the first field, so Escape and the keyboard work straight away.
+  $effect(() => {
+    firstField?.focus();
+  });
 
   // Fill in the owner fields once it has loaded, without overwriting edits.
   $effect(() => {
@@ -153,6 +164,7 @@
       <fieldset disabled={readOnly}>
         <legend>Modified</legend>
         <input
+          bind:this={firstField}
           type="datetime-local"
           step="1"
           bind:value={modifiedText}
@@ -200,15 +212,16 @@
         </fieldset>
       {/if}
 
-      <fieldset disabled={readOnly || ownerState !== "ready"} class="owner-field">
+      <fieldset disabled={readOnly || ownerState !== "ready" || !ownerEditable} class="owner-field">
         <legend>Owner</legend>
         {#if ownerState === "loading"}
           <p class="note">Reading the owner…</p>
         {:else if ownerState === "none"}
           <p class="note">Owners are not available on this location.</p>
         {:else if ownerState === "error"}
-          <p class="note">The owner could not be read.</p>
+          <p class="note">The owner could not be read{ownerError ? `: ${ownerError}` : "."}</p>
         {:else}
+          {#if !ownerEditable}<p class="note">A link's owner can't be changed on this server.</p>{/if}
           <label>User ID <input bind:value={uidText} inputmode="numeric" aria-label="User ID" data-testid="properties-uid" /></label>
           <label>Group ID <input bind:value={gidText} inputmode="numeric" aria-label="Group ID" data-testid="properties-gid" /></label>
         {/if}

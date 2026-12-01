@@ -308,7 +308,7 @@
   /** Open the Settings screen (also from the macOS app menu), unless another
    *  window is in the way. */
   function openSettings(section: SettingsSection = "appearance") {
-    if (frozen || dialog || passwordPrompt || editing !== undefined || importing || comparing || renaming || checksumJob || viewing || diffing) return;
+    if (frozen || dialog || propertiesOf || linkIn || passwordPrompt || editing !== undefined || importing || comparing || renaming || checksumJob || viewing || diffing) return;
     menu = null;
     showPalette = false;
     showFind = false;
@@ -1384,9 +1384,11 @@
 
   /** Open the Properties dialog for one item of the active pane. */
   function openProperties(entry: Entry) {
+    const loc = active.location;
+    if (!loc) return;
     propertiesOf = {
       entry,
-      fs: active.location?.fs ?? "local",
+      fs: loc.fs,
       // Archive contents and search results can't be changed in place.
       readOnly: active.inArchive || active.results != null,
     };
@@ -1695,7 +1697,7 @@
 
   function onkeydown(e: KeyboardEvent) {
     // A dialog, window or the server form is open: its keys are its own.
-    if (frozen || menu || dialog || passwordPrompt || editing !== undefined || importing || comparing || renaming || showPalette || showFind || checksumJob || showInsights || aboutPage || settingsPage || viewing || diffing) return;
+    if (frozen || menu || dialog || propertiesOf || linkIn || passwordPrompt || editing !== undefined || importing || comparing || renaming || showPalette || showFind || checksumJob || showInsights || aboutPage || settingsPage || viewing || diffing) return;
     // Shortcuts from Settings (or the defaults) for the palette's commands.
     const hit = lookup(prefs.bindings, e, isMac);
     const t = e.target as HTMLElement | null;

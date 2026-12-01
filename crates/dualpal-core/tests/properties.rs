@@ -122,3 +122,55 @@ async fn refuses_to_overwrite_an_existing_name_with_a_link() {
     assert_eq!(info.status, OperationStatus::Failed);
     assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sets_the_modified_date_of_a_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("photos");
+    std::fs::create_dir(&dir).unwrap();
+    let when: i64 = 1_500_000_000_000;
+    let info = run(
+        &queue(),
+        Operation::SetModified {
+            location: loc(&dir),
+            modified_ms: when,
+        },
+    )
+    .await;
+    assert_eq!(info.status, OperationStatus::Completed, "{:?}", info.error);
+    let got = LocalFs::new()
+        .stat(&dir.to_string_lossy())
+        .await
+        .unwrap()
+        .modified_ms
+        .unwrap();
+    assert!((got - when).abs() <= 1000, "stored {got}, wanted {when}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sets_the_modified_date_of_a_read_only_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("locked.txt");
+    std::fs::write(&file, "x").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let when: i64 = 1_400_000_000_000;
+    let info = run(
+        &queue(),
+        Operation::SetModified {
+            location: loc(&file),
+            modified_ms: when,
+        },
+    )
+    .await;
+    assert_eq!(info.status, OperationStatus::Completed, "{:?}", info.error);
+    let got = LocalFs::new()
+        .stat(&file.to_string_lossy())
+        .await
+        .unwrap()
+        .modified_ms
+        .unwrap();
+    assert!((got - when).abs() <= 1000, "stored {got}, wanted {when}");
+}

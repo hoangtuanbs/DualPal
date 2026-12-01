@@ -51,6 +51,8 @@ sevenz-rust2.workspace = true
 ruzstd.workspace = true
 unrar_sys.workspace = true
 
+filetime = "0.2"
+
 [dev-dependencies]
 # Writers for the archive tests.
 sevenz-rust2 = { workspace = true, features = ["compress"] }
@@ -66,7 +68,6 @@ async_zip = { workspace = true, features = ["tokio-fs"] }
 regex.workspace = true
 proptest = "1"
 insta = { version = "1", features = ["json"] }
-filetime = "0.2"
 rstest = "0.25"
 criterion = "0.5"
 dualpal-testkit = { path = "../dualpal-testkit" }

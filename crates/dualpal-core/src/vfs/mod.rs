@@ -242,9 +242,12 @@ pub trait FileSystem: Send + Sync {
             "changing permissions here: {path}"
         )))
     }
-    /// Set the modification time. Backends that cannot do this may ignore it.
-    async fn set_modified(&self, _path: &str, _modified_ms: i64) -> Result<()> {
-        Ok(())
+    /// Set the modification time. Backends that cannot do this report it as
+    /// unsupported, so the caller can tell the user instead of saying it worked.
+    async fn set_modified(&self, path: &str, _modified_ms: i64) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "changing the modified date here: {path}"
+        )))
     }
     /// The numeric owner and group of an item, when the file system has them
     /// (Unix disks and SFTP servers). `None` where it has no owners.

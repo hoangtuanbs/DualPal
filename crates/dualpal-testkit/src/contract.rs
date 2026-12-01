@@ -129,6 +129,7 @@ pub async fn run_contract(fs: Arc<dyn FileSystem>, base: &str, caps: Caps) {
     listing_1000_entries(&fs, base).await;
     concurrent_writers(&fs, base).await;
     symlink_reported(&fs, base, caps).await;
+    create_symlink_round_trip(&fs, base, caps).await;
     empty_folders_survive(&fs, base, caps).await;
     display_name_and_id(&fs, base).await;
 }
@@ -597,6 +598,31 @@ pub async fn symlink_reported(fs: &Arc<dyn FileSystem>, base: &str, caps: Caps) 
         let _ = (fs, base);
         eprintln!("skipped: symlink creation is not available here");
     }
+}
+
+/// A link made through `create_symlink` points at the target as typed, so a
+/// relative target resolves from the link's own folder. Run against every
+/// backend that has links, including SFTP (where the argument order matters).
+pub async fn create_symlink_round_trip(fs: &Arc<dyn FileSystem>, base: &str, caps: Caps) {
+    if !caps.symlinks {
+        eprintln!("skipped: backend has no symlinks");
+        return;
+    }
+    let d = case_dir(fs, base, "029-create-symlink").await;
+    let target = fs.join(&d, "real.txt");
+    write_bytes(fs, &target, b"hi").await.unwrap();
+    let link = fs.join(&d, "alias.txt");
+    fs.create_symlink("real.txt", &link).await.unwrap();
+    let e = fs.stat(&link).await.unwrap();
+    assert!(e.symlink, "created link is not a link");
+    let mut text = Vec::new();
+    fs.open_read(&link)
+        .await
+        .unwrap()
+        .read_to_end(&mut text)
+        .await
+        .unwrap();
+    assert_eq!(text, b"hi", "link does not reach its target");
 }
 
 /// VFS-CON-028

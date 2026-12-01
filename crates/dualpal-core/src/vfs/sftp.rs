@@ -839,6 +839,19 @@ impl FileSystem for SftpFs {
 
     async fn set_owner(&self, path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
         let live = self.sftp().await?;
+        // The client sends both ids whenever either is set, and a missing one
+        // goes out as 0 (root). Fill the unchanged one in from the item first.
+        let (uid, gid) = match (uid, gid) {
+            (Some(u), Some(g)) => (Some(u), Some(g)),
+            (u, g) => {
+                let now = live
+                    .sftp
+                    .symlink_metadata(path)
+                    .await
+                    .map_err(|e| map_err(path, e))?;
+                (u.or(now.uid), g.or(now.gid))
+            }
+        };
         let attrs = FileAttributes {
             uid,
             gid,
@@ -852,9 +865,11 @@ impl FileSystem for SftpFs {
 
     async fn create_symlink(&self, target: &str, link: &str) -> Result<()> {
         let live = self.sftp().await?;
-        // SFTP's SYMLINK takes the new link's path first, then what it points at.
+        // OpenSSH's sftp-server reads SYMLINK as (target, link), the reverse of
+        // the draft spec, and every client follows it. russh-sftp writes its
+        // first argument first on the wire, so the target goes first here.
         live.sftp
-            .symlink(link, target)
+            .symlink(target, link)
             .await
             .map_err(|e| map_err(link, e))
     }

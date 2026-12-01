@@ -25,7 +25,7 @@ function entry(over: Partial<Entry> = {}): Entry {
 }
 
 /** Answer `ownership` with `owner` (or null for "no owners here", or throw when `fail`). */
-function setup(e: Entry, { owner = { uid: 1000, gid: 1000 } as { uid: number; gid: number } | null, fail = false, readOnly = false } = {}) {
+function setup(e: Entry, { owner = { uid: 1000, gid: 1000 } as { uid: number; gid: number } | null, fail = false, readOnly = false, fs = "local" } = {}) {
   const mock = installMockBackend();
   const inner = (globalThis as any).__TAURI_INTERNALS__.invoke;
   (globalThis as any).__TAURI_INTERNALS__.invoke = (cmd: string, args: any, opts: any) => {
@@ -34,7 +34,7 @@ function setup(e: Entry, { owner = { uid: 1000, gid: 1000 } as { uid: number; gi
   };
   const onapply = vi.fn();
   const oncancel = vi.fn();
-  render(PropertiesDialog, { props: { entry: e, fs: "local", readOnly, onapply, oncancel } });
+  render(PropertiesDialog, { props: { entry: e, fs, readOnly, onapply, oncancel } });
   return { mock, onapply, oncancel };
 }
 
@@ -116,7 +116,8 @@ describe("PropertiesDialog", () => {
 
   it("says when the owner could not be read", async () => {
     setup(entry(), { fail: true });
-    await waitFor(() => expect(screen.getByText("The owner could not be read.")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/The owner could not be read/)).toBeTruthy());
+    expect(screen.getByText(/no$/)).toBeTruthy();
   });
 
   it("is read-only inside archives and closes without applying", async () => {
@@ -126,5 +127,23 @@ describe("PropertiesDialog", () => {
     await userEvent.click(screen.getByTestId("properties-cancel"));
     expect(oncancel).toHaveBeenCalled();
     expect(onapply).not.toHaveBeenCalled();
+  });
+
+  it("starts on the modified date field and closes on Escape", async () => {
+    const { oncancel } = setup(entry());
+    expect(document.activeElement).toBe(screen.getByTestId("properties-modified"));
+    await userEvent.keyboard("{Escape}");
+    expect(oncancel).toHaveBeenCalled();
+  });
+
+  it("shows four octal digits when a special bit is set", async () => {
+    setup(entry({ mode: 0o104755 }));
+    await waitFor(() => expect((screen.getByTestId("properties-octal") as HTMLInputElement).value).toBe("4755"));
+  });
+
+  it("does not offer to change the owner of a link on SFTP", async () => {
+    setup(entry({ symlink: true }), { fs: "sftp:server" });
+    await waitFor(() => expect(screen.getByText(/A link's owner can't be changed/)).toBeTruthy());
+    expect((screen.getByTestId("properties-gid") as HTMLInputElement).matches(":disabled")).toBe(true);
   });
 });

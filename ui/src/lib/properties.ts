@@ -35,9 +35,10 @@ export function parseOctal(text: string): number | null {
   return /^[0-7]{3,4}$/.test(t) ? parseInt(t, 8) : null;
 }
 
-/** The three permission digits of `mode`, e.g. `644`. */
+/** The permission digits of `mode`, e.g. `644`; four when setuid, setgid or sticky is set. */
 export function octal(mode: number): string {
-  return (mode & 0o777).toString(8).padStart(3, "0");
+  const special = mode & 0o7000;
+  return (mode & 0o7777).toString(8).padStart(special ? 4 : 3, "0");
 }
 
 /** Parse a user or group id typed in a field: a whole number from 0 up to 2^32 - 1. */

@@ -29,7 +29,9 @@ describe("permission helpers", () => {
 
   it("shows the three permission digits", () => {
     expect(octal(0o100644)).toBe("644");
-    expect(octal(0o4700)).toBe("700");
+    expect(octal(0o4700)).toBe("4700");
+    expect(octal(0o4755)).toBe("4755");
+    expect(octal(0o700)).toBe("700");
   });
 });
 
