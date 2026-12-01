@@ -123,6 +123,7 @@ fn tested_commands() -> HashSet<&'static str> {
         "checksum_verify",
         "cancel_checksum",
         "checksum_save",
+        "drag_stage",
     ]
     .into_iter()
     .collect()
@@ -1201,6 +1202,7 @@ fn capability_permissions_are_reviewed() {
     [
       "core:default",
       "updater:default",
+      "drag:default",
       "process:allow-restart",
       "process:allow-exit"
     ]
@@ -1988,4 +1990,17 @@ fn checksum_calculate_save_and_verify() {
     assert_eq!(again["kind"], "alreadyExists");
 
     call_ok(&app, "cancel_checksum", json!({ "request": 99 }));
+}
+
+/// CMD-062 — `drag_stage` returns local paths unchanged, in order.
+#[test]
+fn drag_stage_returns_local_paths_unchanged() {
+    let TestApp { app, tmp: _tmp } = app();
+    let paths: Vec<String> = call(
+        &app,
+        "drag_stage",
+        json!({ "locations": [local("/data/a.txt"), local("/data/b.txt")] }),
+    )
+    .unwrap();
+    assert_eq!(paths, vec!["/data/a.txt", "/data/b.txt"]);
 }

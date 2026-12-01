@@ -5,7 +5,15 @@
   import type { PaneGroup, SortKey } from "./pane-state.svelte";
   import { fsNames } from "./fs-names.svelte";
   import { archiveCrumbs } from "./archives.svelte";
-  import { drag, dragging, fromKeyboard, type DropTarget } from "./drag.svelte";
+  import {
+    drag,
+    dragging,
+    fromKeyboard,
+    nativeDragInFlight,
+    shouldStartNativeDrag,
+    startNativeDrag,
+    type DropTarget,
+  } from "./drag.svelte";
   import type { FindSession } from "./find-session.svelte";
   import { prefs } from "./prefs.svelte";
 
@@ -174,6 +182,24 @@
     }
     drag.x = e.clientX;
     drag.y = e.clientY;
+    // Left the window: end the pane drag and hand the files to the OS (copy).
+    if (
+      shouldStartNativeDrag({
+        items: drag.items,
+        from: drag.from,
+        x: e.clientX,
+        y: e.clientY,
+        width: window.innerWidth,
+        height: window.innerHeight,
+        inFlight: nativeDragInFlight(),
+      })
+    ) {
+      const { items, source } = drag;
+      stopListening();
+      endDrag();
+      if (source) void startNativeDrag(items, source);
+      return;
+    }
     drag.move = e.shiftKey;
     drag.target = dropTarget(e.clientX, e.clientY);
   }

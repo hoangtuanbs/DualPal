@@ -1,4 +1,6 @@
-import type { Entry, Location } from "./api";
+import { invoke, Channel } from "@tauri-apps/api/core";
+import { api, type Entry, type Location } from "./api";
+import { DRAG_ICON } from "./drag-icon";
 
 /** Where a drag would drop: a folder in one of the panes. */
 export type DropTarget = { pane: number; folder: Location; name: string; row: string | null };
@@ -35,4 +37,57 @@ if (typeof window !== "undefined") {
 /** True if this `contextmenu` event came from the keyboard. */
 export function fromKeyboard(_e: MouseEvent) {
   return performance.now() - rightPressAt > 1000;
+}
+
+// ---- drag out of the app --------------------------------------------------------
+// A pane drag that leaves the window becomes a native drag (copy only), so the
+// files can be dropped into Finder, Explorer or other apps.
+
+/** True if (x, y) lies outside the webview's client area. */
+export function isOutsideWindow(x: number, y: number, width: number, height: number): boolean {
+  return x < 0 || y < 0 || x >= width || y >= height;
+}
+
+/** Whether a pane drag should now become a native drag. */
+export function shouldStartNativeDrag(s: {
+  items: Entry[];
+  from: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  inFlight: boolean;
+}): boolean {
+  return s.items.length > 0 && s.from >= 0 && !s.inFlight && isOutsideWindow(s.x, s.y, s.width, s.height);
+}
+
+/** The locations to stage for a native drag: every dragged item, on the source's file system. */
+export function stageLocations(items: Entry[], source: Location): Location[] {
+  return items.map((it) => ({ fs: source.fs, path: it.path }));
+}
+
+let nativeInFlight = false;
+
+/** True while a native drag is being staged or started. */
+export function nativeDragInFlight(): boolean {
+  return nativeInFlight;
+}
+
+/** Stage the files, then start the OS drag (copy mode). Errors are logged, not shown. */
+export async function startNativeDrag(items: Entry[], source: Location): Promise<void> {
+  if (nativeInFlight || items.length === 0) return;
+  nativeInFlight = true;
+  try {
+    const paths = await api.dragStage(stageLocations(items, source));
+    await invoke("plugin:drag|start_drag", {
+      item: { Files: paths },
+      image: DRAG_ICON,
+      options: { mode: "copy" },
+      onEvent: new Channel(),
+    });
+  } catch (e) {
+    console.error("native drag failed", e);
+  } finally {
+    nativeInFlight = false;
+  }
 }

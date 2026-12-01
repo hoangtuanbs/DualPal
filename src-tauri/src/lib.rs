@@ -6,6 +6,7 @@
 mod archive;
 mod commands;
 mod diff;
+mod drag;
 mod remote;
 mod tools;
 mod upgrade;
@@ -241,6 +242,7 @@ pub const COMMANDS: &[&str] = &[
     "remove_favorite",
     "reorder_favorites",
     "open_path",
+    "drag_stage",
     "open_terminal",
     "about_info",
     "third_party_notices",
@@ -353,6 +355,7 @@ macro_rules! all_commands {
             commands::remove_favorite,
             commands::reorder_favorites,
             commands::open_path,
+            drag::drag_stage,
             commands::open_terminal,
             commands::about_info,
             commands::third_party_notices,
@@ -496,13 +499,16 @@ fn secrets_from_env() -> Arc<dyn SecretStore> {
 }
 
 /// Plugins that exist only on desktop: in-app updates, relaunch after one,
-/// and the window's size and position kept from the last run.
+/// native drag-out of files, and the window's size and position kept from
+/// the last run.
 #[cfg(desktop)]
 fn desktop_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     use tauri_plugin_window_state::StateFlags;
     builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // Lets the window start a native drag of files to other apps.
+        .plugin(tauri_plugin_drag::init())
         .plugin(
             tauri_plugin_window_state::Builder::new()
                 // Size, place and maximized, not visibility or decorations,
