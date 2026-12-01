@@ -721,8 +721,8 @@ export const api = {
       secret: opts.secret ?? null,
       remember: opts.remember ?? false,
       trust: opts.trust ?? null,
-      trustHost: opts.trustHost ?? null,
-      trustPort: opts.trustPort ?? null,
+      // Sent only when the trust prompt named a host, so existing calls keep their arguments.
+      ...(opts.trustHost ? { trustHost: opts.trustHost, trustPort: opts.trustPort ?? null } : {}),
     }),
   disconnect: (id: string) => invoke<void>("disconnect", { id }),
   addConnectionFavorite: (id: string, favorite: RemoteFavorite) =>

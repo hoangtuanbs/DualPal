@@ -198,6 +198,6 @@ describe("connect trust arguments", () => {
     });
 
     await api.connect("c1");
-    expect(mock.lastCall("connect")).toMatchObject({ trust: null, trustHost: null, trustPort: null });
+    expect(mock.lastCall("connect")).toEqual({ id: "c1", secret: null, remember: false, trust: null });
   });
 });
