@@ -155,6 +155,7 @@ test.describe("UI-E2E operations", () => {
     await expect.poll(() => enqueued(page)).toEqual([
       {
         type: "compress",
+        format: "zip",
         sources: [
           { fs: "local", path: "/home/user/a.txt" },
           { fs: "local", path: "/home/user/b.txt" },
