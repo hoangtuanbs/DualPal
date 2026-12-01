@@ -40,7 +40,7 @@ describe("UI-UNIT-056 Pane showing search results", () => {
     session.files = 3;
     state.showResults({ fs: "local", path: "/w" }, "x", [found("/w/a/x.txt"), found("/w/b.txt")], 42);
     const group = new PaneGroup(state);
-    render(Pane, { props: { group, index: 0, active: true, onfocus: vi.fn(), oncontext: vi.fn(), ondrop: vi.fn(), search: session } });
+    render(Pane, { props: { group, index: 0, active: true, onfocus: vi.fn(), oncontext: vi.fn(), ondrop: vi.fn(), onnotice: vi.fn(), search: session } });
 
     const bar = screen.getByTestId("pane-left-results");
     expect(bar).toHaveTextContent("Search results for “x” in /w");

@@ -773,4 +773,6 @@ export const api = {
     listen<ArchiveProgress>("archive-progress", (e) => cb(e.payload)),
   onOperationUpdated: (cb: (info: OperationInfo) => void): Promise<UnlistenFn> =>
     listen<OperationInfo>("operation-updated", (e) => cb(e.payload)),
+  /** Download server files to a temp folder for a native drag; returns local paths. */
+  dragStage: (locations: Location[]) => invoke<string[]>("drag_stage", { locations }),
 };

@@ -26,7 +26,7 @@ function mouse(el: HTMLElement, type: "mouseup" | "mousedown" | "auxclick", butt
 
 function renderPane(group: PaneGroup) {
   render(Pane, {
-    props: { group, index: 0, active: true, onfocus: vi.fn(), oncontext: vi.fn(), ondrop: vi.fn() },
+    props: { group, index: 0, active: true, onfocus: vi.fn(), oncontext: vi.fn(), ondrop: vi.fn(), onnotice: vi.fn() },
   });
   return screen.getByTestId("pane-left");
 }

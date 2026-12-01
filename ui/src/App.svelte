@@ -27,7 +27,7 @@
   import Pane from "./lib/Pane.svelte";
   import Inspector from "./lib/Inspector.svelte";
   import ContextMenu, { type MenuItem } from "./lib/ContextMenu.svelte";
-  import { drag, fromKeyboard, type DropTarget } from "./lib/drag.svelte";
+  import { drag, fromKeyboard, nativeDrag, nativeDragInFlight, STAGING_NOTICE, type DropTarget } from "./lib/drag.svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { copyText } from "./lib/about";
   import Sidebar from "./lib/Sidebar.svelte";
@@ -1595,6 +1595,11 @@
     const at = (p: { x: number; y: number }) => folderAt(p.x / devicePixelRatio, p.y / devicePixelRatio);
     getCurrentWebview()
       .onDragDropEvent(({ payload }) => {
+        // A drag Dual Pal started is still in flight: its own drops are not new copies.
+        if (nativeDragInFlight()) {
+          drag.target = null;
+          return;
+        }
         if (payload.type === "enter" || payload.type === "over") {
           drag.target = at(payload.position);
         } else if (payload.type === "drop") {
@@ -1819,6 +1824,9 @@
           <button onclick={cancelOpening}>Cancel</button>
         </span>
       {/if}
+      {#if nativeDrag.staging}
+        <span class="notice" data-testid="drag-staging">{STAGING_NOTICE}</span>
+      {/if}
       {#if notice}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <span class="notice" title={notice} onclick={() => (notice = null)}>{notice}</span>
@@ -1955,6 +1963,7 @@
           onfocus={() => (activeIndex = i)}
           oncontext={openMenu}
           ondrop={dropped}
+          onnotice={(m) => (notice = m)}
           search={findSession}
         />
       {/each}

@@ -5,7 +5,15 @@
   import type { PaneGroup, SortKey } from "./pane-state.svelte";
   import { fsNames } from "./fs-names.svelte";
   import { archiveCrumbs } from "./archives.svelte";
-  import { drag, dragging, fromKeyboard, type DropTarget } from "./drag.svelte";
+  import {
+    drag,
+    dragging,
+    fromKeyboard,
+    nativeDragInFlight,
+    shouldStartNativeDrag,
+    startNativeDrag,
+    type DropTarget,
+  } from "./drag.svelte";
   import type { FindSession } from "./find-session.svelte";
   import { prefs } from "./prefs.svelte";
 
@@ -16,6 +24,7 @@
     onfocus,
     oncontext,
     ondrop,
+    onnotice,
     search,
   }: {
     group: PaneGroup;
@@ -27,6 +36,8 @@
     oncontext: (x: number, y: number, entry: Entry | null) => void;
     /** Dragged items let go over a folder. */
     ondrop: (items: Entry[], from: Location, target: DropTarget, move: boolean) => void;
+    /** A short message for the user, e.g. why a drag out of the app failed. */
+    onnotice: (message: string) => void;
     /** The Find dialog's search, whose results a pane may be showing. */
     search?: FindSession;
   } = $props();
@@ -174,6 +185,24 @@
     }
     drag.x = e.clientX;
     drag.y = e.clientY;
+    // Left the window: end the pane drag and hand the files to the OS (copy).
+    if (
+      shouldStartNativeDrag({
+        items: drag.items,
+        from: drag.from,
+        x: e.clientX,
+        y: e.clientY,
+        width: window.innerWidth,
+        height: window.innerHeight,
+        inFlight: nativeDragInFlight(),
+      })
+    ) {
+      const { items, source } = drag;
+      stopListening();
+      endDrag();
+      if (source) void startNativeDrag(items, source, onnotice);
+      return;
+    }
     drag.move = e.shiftKey;
     drag.target = dropTarget(e.clientX, e.clientY);
   }

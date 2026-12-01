@@ -6,6 +6,7 @@
 mod archive;
 mod commands;
 mod diff;
+mod drag;
 mod remote;
 mod tools;
 mod upgrade;
@@ -57,6 +58,8 @@ pub struct AppState {
     pub start_paths: Mutex<HashMap<String, String>>,
     /// Downloaded copies of remote files for previews and compare apps.
     pub preview_dir: PathBuf,
+    /// Remote files staged for drag-out to other apps.
+    pub drag_dir: PathBuf,
     pub sync: Arc<SyncEngine>,
     pub live: Arc<LiveSync>,
     pub sync_favorites: SyncFavorites,
@@ -98,6 +101,9 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
     let preview_dir = cache_dir.join("preview");
     // Previews are only useful for one run of the app.
     let _ = std::fs::remove_dir_all(&preview_dir);
+    // Staged drag copies are only needed while the drag is in progress.
+    let drag_dir = cache_dir.join("drag");
+    let _ = std::fs::remove_dir_all(&drag_dir);
     // Kept across runs: copies holding saves that never reached the server
     // come back as sessions to upload.
     let edits_dir = data_dir.join("edits");
@@ -140,6 +146,7 @@ pub fn build_state(dirs: AppDirs, secrets: Arc<dyn SecretStore>) -> std::io::Res
         editor,
         start_paths: Mutex::new(HashMap::new()),
         preview_dir,
+        drag_dir,
         sync,
         live,
         sync_favorites,
@@ -241,6 +248,7 @@ pub const COMMANDS: &[&str] = &[
     "remove_favorite",
     "reorder_favorites",
     "open_path",
+    "drag_stage",
     "open_terminal",
     "about_info",
     "third_party_notices",
@@ -353,6 +361,7 @@ macro_rules! all_commands {
             commands::remove_favorite,
             commands::reorder_favorites,
             commands::open_path,
+            drag::drag_stage,
             commands::open_terminal,
             commands::about_info,
             commands::third_party_notices,
@@ -496,13 +505,16 @@ fn secrets_from_env() -> Arc<dyn SecretStore> {
 }
 
 /// Plugins that exist only on desktop: in-app updates, relaunch after one,
-/// and the window's size and position kept from the last run.
+/// native drag-out of files, and the window's size and position kept from
+/// the last run.
 #[cfg(desktop)]
 fn desktop_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     use tauri_plugin_window_state::StateFlags;
     builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        // Lets the window start a native drag of files to other apps.
+        .plugin(tauri_plugin_drag::init())
         .plugin(
             tauri_plugin_window_state::Builder::new()
                 // Size, place and maximized, not visibility or decorations,

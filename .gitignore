@@ -6,3 +6,6 @@ node_modules/
 /src-tauri/gen/schemas
 test-results/
 ui/coverage/
+
+# insta snapshot leftovers
+*.pending-snap
