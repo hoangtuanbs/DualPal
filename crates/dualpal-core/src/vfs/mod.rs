@@ -242,10 +242,39 @@ pub trait FileSystem: Send + Sync {
             "changing permissions here: {path}"
         )))
     }
-    /// Set the modification time. Backends that cannot do this may ignore it.
-    async fn set_modified(&self, _path: &str, _modified_ms: i64) -> Result<()> {
-        Ok(())
+    /// Set the modification time. Backends that cannot do this report it as
+    /// unsupported, so the caller can tell the user instead of saying it worked.
+    async fn set_modified(&self, path: &str, _modified_ms: i64) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "changing the modified date here: {path}"
+        )))
     }
+    /// The numeric owner and group of an item, when the file system has them
+    /// (Unix disks and SFTP servers). `None` where it has no owners.
+    async fn owner(&self, _path: &str) -> Result<Option<Owner>> {
+        Ok(None)
+    }
+    /// Change the owner and/or group of an item. `None` leaves that one as it is.
+    async fn set_owner(&self, path: &str, _uid: Option<u32>, _gid: Option<u32>) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "changing the owner here: {path}"
+        )))
+    }
+    /// Create a symbolic link at `link` pointing at `target`, which is kept
+    /// exactly as given (it may be relative to the link's folder).
+    async fn create_symlink(&self, target: &str, link: &str) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "creating a link to {target} at {link}"
+        )))
+    }
+}
+
+/// Numeric owner (user id) and group id of an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// All file systems the app currently knows about, keyed by id.

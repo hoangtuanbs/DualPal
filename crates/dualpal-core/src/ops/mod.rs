@@ -77,6 +77,19 @@ pub enum Operation {
     },
     /// Change Unix permission bits of one item.
     SetMode { location: Location, mode: u32 },
+    /// Change the owner and/or group of one item. `None` keeps that one.
+    SetOwner {
+        location: Location,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    },
+    /// Set the modification time (milliseconds since the Unix epoch) of one item.
+    SetModified {
+        location: Location,
+        modified_ms: i64,
+    },
+    /// Create a symbolic link at `link` pointing at `target`, kept as typed.
+    CreateSymlink { target: String, link: Location },
     /// Create a new folder at `location`.
     CreateDir { location: Location },
     /// Rename an item in place.
@@ -160,6 +173,9 @@ impl Operation {
             Operation::Delete { .. } => "delete",
             Operation::Compress { .. } => "compress",
             Operation::SetMode { .. } => "setMode",
+            Operation::SetOwner { .. } => "setOwner",
+            Operation::SetModified { .. } => "setModified",
+            Operation::CreateSymlink { .. } => "createSymlink",
             Operation::CreateDir { .. } => "createDir",
             Operation::Rename { .. } => "rename",
             Operation::BatchRename { .. } => "batchRename",
@@ -211,6 +227,9 @@ impl Operation {
                 targets.iter().map(|l| l.fs.clone()).collect()
             }
             Operation::SetMode { location, .. }
+            | Operation::SetOwner { location, .. }
+            | Operation::SetModified { location, .. }
+            | Operation::CreateSymlink { link: location, .. }
             | Operation::CreateDir { location }
             | Operation::Rename { location, .. } => vec![location.fs.clone()],
             Operation::BatchRename { items } => {
@@ -265,6 +284,21 @@ impl Operation {
             }
             Operation::SetMode { location, mode } => {
                 format!("Set permissions of {} to {mode:o}", location.path)
+            }
+            Operation::SetOwner { location, uid, gid } => {
+                let who = |id: &Option<u32>| id.map_or("unchanged".to_string(), |v| v.to_string());
+                format!(
+                    "Set owner of {} to user {}, group {}",
+                    location.path,
+                    who(uid),
+                    who(gid)
+                )
+            }
+            Operation::SetModified { location, .. } => {
+                format!("Set modified date of {}", location.path)
+            }
+            Operation::CreateSymlink { target, link } => {
+                format!("Link {} to {target}", link.path)
             }
             Operation::CreateDir { location } => format!("New folder {}", location.path),
             Operation::Rename { location, new_name } => {

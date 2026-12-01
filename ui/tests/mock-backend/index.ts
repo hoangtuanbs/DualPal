@@ -224,6 +224,8 @@ const handlers: Record<string, Handler> = {
     return parent ? { fs: loc.fs, path: parent } : null;
   },
   available_space: (_a, s) => s.scenario.volumes[0]?.availableBytes ?? null,
+  // Owners as a Unix disk reports them; the dialog reads them when it opens.
+  ownership: () => ({ uid: 1000, gid: 1000 }),
   stat: (a, s) => {
     const loc: Location = a.location;
     const t = s.scenario.trees[loc.fs] ?? s.scenario.trees.local;

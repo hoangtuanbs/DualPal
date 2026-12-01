@@ -41,6 +41,7 @@ fn tested_commands() -> HashSet<&'static str> {
         "clear_activity",
         "volumes",
         "available_space",
+        "ownership",
         "favorites",
         "add_favorite",
         "remove_favorite",

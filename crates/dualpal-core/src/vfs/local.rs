@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 
-use super::{Entry, EntryKind, FileSystem, Reader, Writer};
+use super::{Entry, EntryKind, FileSystem, Owner, Reader, Writer};
 use crate::error::{Error, Result};
 
 pub struct LocalFs {
@@ -365,13 +365,63 @@ impl FileSystem for LocalFs {
     async fn set_modified(&self, path: &str, modified_ms: i64) -> Result<()> {
         let path = path.to_string();
         tokio::task::spawn_blocking(move || {
-            let t = SystemTime::UNIX_EPOCH
-                + std::time::Duration::from_millis(modified_ms.max(0) as u64);
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .and_then(|f| f.set_modified(t))
-                .map_err(|e| Error::io(&path, e))
+            // filetime works on folders and read-only files alike, which
+            // opening the file for writing does not.
+            let t = filetime::FileTime::from_unix_time(
+                modified_ms.div_euclid(1000),
+                (modified_ms.rem_euclid(1000) * 1_000_000) as u32,
+            );
+            filetime::set_file_mtime(&path, t).map_err(|e| Error::io(&path, e))
+        })
+        .await
+        .map_err(|e| Error::Invalid(e.to_string()))?
+    }
+
+    #[cfg(unix)]
+    async fn owner(&self, path: &str) -> Result<Option<Owner>> {
+        use std::os::unix::fs::MetadataExt;
+        // The item itself, not a link's target, as `stat` reports it.
+        let meta = tokio::fs::symlink_metadata(path)
+            .await
+            .map_err(|e| Error::io(path, e))?;
+        Ok(Some(Owner {
+            uid: meta.uid(),
+            gid: meta.gid(),
+        }))
+    }
+
+    #[cfg(unix)]
+    async fn set_owner(&self, path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            // lchown: a link's own owner changes, not its target's.
+            std::os::unix::fs::lchown(&path, uid, gid).map_err(|e| Error::io(&path, e))
+        })
+        .await
+        .map_err(|e| Error::Invalid(e.to_string()))?
+    }
+
+    async fn create_symlink(&self, target: &str, link: &str) -> Result<()> {
+        check_new_name(link)?;
+        let (target, link) = (target.to_string(), link.to_string());
+        tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            let made = std::os::unix::fs::symlink(&target, &link);
+            #[cfg(windows)]
+            let made = {
+                // A relative target is relative to the link's folder, not to
+                // the app's current folder.
+                let resolved = match Path::new(&link).parent() {
+                    Some(dir) if Path::new(&target).is_relative() => dir.join(&target),
+                    _ => PathBuf::from(&target),
+                };
+                if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+                    std::os::windows::fs::symlink_dir(&target, &link)
+                } else {
+                    std::os::windows::fs::symlink_file(&target, &link)
+                }
+            };
+            made.map_err(|e| Error::io(&link, e))
         })
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?

@@ -23,7 +23,7 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::sync::Mutex;
 
-use super::{posix, Entry, EntryKind, FileSystem, Reader, Writer};
+use super::{posix, Entry, EntryKind, FileSystem, Owner, Reader, Writer};
 use crate::connections::SshAuth;
 use crate::error::{Error, Result};
 
@@ -822,6 +822,56 @@ impl FileSystem for SftpFs {
             .set_metadata(path, attrs)
             .await
             .map_err(|e| map_err(path, e))
+    }
+
+    async fn owner(&self, path: &str) -> Result<Option<Owner>> {
+        let live = self.sftp().await?;
+        let meta = live
+            .sftp
+            .symlink_metadata(path)
+            .await
+            .map_err(|e| map_err(path, e))?;
+        Ok(match (meta.uid, meta.gid) {
+            (Some(uid), Some(gid)) => Some(Owner { uid, gid }),
+            _ => None,
+        })
+    }
+
+    async fn set_owner(&self, path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+        let live = self.sftp().await?;
+        // The client sends both ids whenever either is set, and a missing one
+        // goes out as 0 (root). Fill the unchanged one in from the item first.
+        let (uid, gid) = match (uid, gid) {
+            (Some(u), Some(g)) => (Some(u), Some(g)),
+            (u, g) => {
+                let now = live
+                    .sftp
+                    .symlink_metadata(path)
+                    .await
+                    .map_err(|e| map_err(path, e))?;
+                (u.or(now.uid), g.or(now.gid))
+            }
+        };
+        let attrs = FileAttributes {
+            uid,
+            gid,
+            ..FileAttributes::empty()
+        };
+        live.sftp
+            .set_metadata(path, attrs)
+            .await
+            .map_err(|e| map_err(path, e))
+    }
+
+    async fn create_symlink(&self, target: &str, link: &str) -> Result<()> {
+        let live = self.sftp().await?;
+        // OpenSSH's sftp-server reads SYMLINK as (target, link), the reverse of
+        // the draft spec, and every client follows it. russh-sftp writes its
+        // first argument first on the wire, so the target goes first here.
+        live.sftp
+            .symlink(target, link)
+            .await
+            .map_err(|e| map_err(link, e))
     }
 
     async fn set_modified(&self, path: &str, modified_ms: i64) -> Result<()> {

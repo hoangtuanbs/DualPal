@@ -207,6 +207,16 @@ pub async fn available_space(location: Location) -> Option<u64> {
     .flatten()
 }
 
+/// Numeric owner of `location`, where its file system has owners (Unix disks, SFTP).
+#[tauri::command]
+pub async fn ownership(
+    state: State<'_, AppState>,
+    location: Location,
+) -> CmdResult<Option<dualpal_core::vfs::Owner>> {
+    let fs = state.registry.get(&location.fs)?;
+    fs.owner(&location.path).await
+}
+
 #[tauri::command]
 pub fn favorites(state: State<'_, AppState>) -> Vec<Favorite> {
     state.favorites.list()

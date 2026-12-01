@@ -142,6 +142,9 @@ export type Operation =
   | { type: "delete"; targets: Location[] }
   | { type: "compress"; sources: Location[]; destination: Location }
   | { type: "setMode"; location: Location; mode: number }
+  | { type: "setOwner"; location: Location; uid: number | null; gid: number | null }
+  | { type: "setModified"; location: Location; modifiedMs: number }
+  | { type: "createSymlink"; target: string; link: Location }
   | { type: "createDir"; location: Location }
   | { type: "rename"; location: Location; newName: string }
   | { type: "batchRename"; items: { location: Location; newName: string }[] }
@@ -663,6 +666,8 @@ export const api = {
   stat: (location: Location) => invoke<Entry>("stat", { location }),
   /** Size of a folder. `request` names the calculation for `cancelFolderSize`. */
   folderSize: (location: Location, request: number) => invoke<FolderSize>("folder_size", { location, request }),
+  /** Numeric owner of an item, or null where the file system has no owners. */
+  ownership: (location: Location) => invoke<{ uid: number; gid: number } | null>("ownership", { location }),
   cancelFolderSize: (request: number) => invoke<void>("cancel_folder_size", { request }),
   /** Search below `location` for names matching `query` (and `criteria`, when
    *  given). `request` names the search for `cancelFindFiles`. */
